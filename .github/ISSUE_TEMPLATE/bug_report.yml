@@ -1,0 +1,60 @@
+name: Bug Report / 问题反馈
+description: Report a bug, audio glitch, or unexpected volume/device behavior.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量提供以下信息以便快速定位问题。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述 / Summary
+      description: 简述发生了什么以及期望的行为。
+      placeholder: 例如：大声说话后监听声音突然变小，状态栏显示……
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. 选择麦克风 ……
+        2. 点击开始监听
+        3. 打开游戏/语音软件并 ……
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本 / Version
+      placeholder: 例如 v1.1.0 或 commit hash
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 系统与音频设备 / OS & Audio Devices
+      description: Windows 版本、麦克风型号、耳机/声卡型号、驱动/控制软件（如 Realtek / G HUB / Sonar / Voicemeeter）
+      placeholder: Windows 11 23H2 / HyperX Cloud III / Realtek
+    validations:
+      required: true
+
+  - type: input
+    id: status
+    attributes:
+      label: 状态栏与底栏信息 / Status Bar & Footer
+      description: 出现问题时主窗口顶部状态栏（含周期与“原始”标记）以及底部“系统麦 XX%”显示的内容。
+      placeholder: 例如：正在监听 · 2.67 ms · 原始 / 系统麦 100%
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 排查确认 / Quick Checks
+      options:
+        - label: 问题发生时，已确认 Windows 声音设置中的麦克风“级别”没有被游戏/语音软件调低
+        - label: 点击“停止监听 → 开始监听”后问题是否恢复？（请在补充说明中写明）

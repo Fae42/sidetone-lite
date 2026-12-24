@@ -26,6 +26,13 @@ jobs:
         shell: msys2 {0}
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./build.ps1
 
+      - name: Report executable size
+        run: |
+          $exe = Get-Item dist/Jianting.exe
+          $kib = [Math]::Round($exe.Length / 1024.0, 1)
+          Write-Host "Executable size: $($exe.Length) bytes ($kib KiB)"
+          "### Build Artifact`n- ``dist/Jianting.exe``: **$kib KiB** ($($exe.Length) bytes)" >> $env:GITHUB_STEP_SUMMARY
+
       - name: Run tests
         shell: msys2 {0}
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./test.ps1

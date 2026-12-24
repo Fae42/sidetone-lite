@@ -19,6 +19,8 @@ $sources = Get-ChildItem (Join-Path $root 'src') -Filter '*.cpp' |
 $arguments = @(
     '-std=c++20',
     '-Os',
+    '-Wall',
+    '-Wextra',
     '-DNDEBUG',
     '-DUNICODE',
     '-D_UNICODE',
@@ -46,6 +48,7 @@ if (Test-Path $resource) {
     $arguments += $resourceObject
 }
 
+$outputExe = Join-Path $dist 'Jianting.exe'
 $arguments += @(
     '-Wl,--gc-sections',
     '-Wl,-s',
@@ -59,8 +62,15 @@ $arguments += @(
     '-lgdi32',
     '-luser32',
     '-o',
-    (Join-Path $dist 'Jianting.exe')
+    $outputExe
 )
 
 & $compiler @arguments
-exit $LASTEXITCODE
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}
+
+$sizeBytes = (Get-Item $outputExe).Length
+$sizeKiB = [Math]::Round($sizeBytes / 1024.0, 1)
+Write-Host ("Built {0} ({1} bytes / {2} KiB)" -f $outputExe, $sizeBytes, $sizeKiB)
+exit 0

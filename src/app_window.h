@@ -26,6 +26,7 @@ private:
     LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
     void OnCreate();
     void OnCommand(int id);
+    void OnTimer();
     void OnDestroy();
     void OnDeviceChange(DWORD kind, const wchar_t* id);
     void RefreshDevices();
@@ -33,7 +34,13 @@ private:
     void StopListening();
     void SetRunningUi(bool running);
     void SetStatus(const std::wstring& text, int kind);
-    void UpdateVolume();
+    void UpdateVolume(bool persist);
+    void PersistSettings();
+    void StartMeterTimer();
+    void StopMeterTimer();
+    void UpdateFooter(bool force);
+    void DrawMeter(HDC dc);
+    RECT MeterRect() const;
     void UpdateFonts();
     void Layout();
     void DrawItem(const DRAWITEMSTRUCT& item);
@@ -59,8 +66,14 @@ private:
     std::vector<InputDevice> devices_;
     std::wstring activeInputId_;
     std::wstring rememberedInputId_;
+    std::wstring lastFooterText_;
     UINT dpi_ = 96;
+    int volumePercent_ = 50;
+    float meterLevel_ = 0.0f;
+    float meterPeak_ = 0.0f;
     bool running_ = false;
     bool gateEnabled_ = false;
+    bool meterTimerActive_ = false;
+    bool footerWarning_ = false;
     int statusKind_ = 0;
 };

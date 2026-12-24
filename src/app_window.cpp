@@ -1,4 +1,6 @@
 #include "app_window.h"
+
+#include "com_utils.h"
 #include "resource.h"
 #include "settings.h"
 
@@ -7,12 +9,17 @@
 #include <uxtheme.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <memory>
 
 namespace {
 constexpr wchar_t kClassName[] = L"JiantingWindow";
 constexpr UINT kAudioMessage = WM_APP + 1;
 constexpr UINT kDeviceMessage = WM_APP + 2;
+constexpr UINT_PTR kMeterTimerId = 1;
+constexpr UINT kMeterIntervalMs = 33;
+
 constexpr int kDevice = 1001;
 constexpr int kVolume = 1002;
 constexpr int kGate = 1003;
@@ -22,16 +29,21 @@ constexpr int kInputLabel = 1006;
 constexpr int kVolumeLabel = 1007;
 constexpr int kVolumeValue = 1008;
 constexpr int kFooter = 1009;
+
 constexpr DWORD kDeviceState = 1;
 constexpr DWORD kDeviceAdded = 2;
 constexpr DWORD kDeviceRemoved = 3;
 constexpr DWORD kDefaultChanged = 4;
+
+constexpr int kClientWidth = 360;
+constexpr int kClientHeight = 304;
 
 constexpr COLORREF kBackground = RGB(15, 17, 16);
 constexpr COLORREF kControl = RGB(27, 31, 28);
 constexpr COLORREF kText = RGB(231, 235, 232);
 constexpr COLORREF kMuted = RGB(139, 150, 143);
 constexpr COLORREF kAccent = RGB(124, 226, 167);
+constexpr COLORREF kWarning = RGB(242, 201, 119);
 constexpr COLORREF kError = RGB(242, 129, 119);
 constexpr COLORREF kBorder = RGB(53, 63, 56);
 
@@ -45,12 +57,29 @@ struct DeviceChangeMessage {
     std::wstring id;
 };
 
-using settings::LoadRememberedInputId;
-using settings::SaveRememberedInputId;
-
+float PeakToMeterLevel(float peak) noexcept {
+    if (peak <= 0.0001f) {
+        return 0.0f;
+    }
+    const float db = 20.0f * std::log10(peak);
+    return std::clamp((db + 54.0f) / 54.0f, 0.0f, 1.0f);
 }
 
-class AppWindow::DeviceNotifier : public IMMNotificationClient {
+HWND MakeControl(
+    DWORD extendedStyle,
+    const wchar_t* className,
+    const wchar_t* text,
+    DWORD style,
+    int id,
+    HWND parent,
+    HINSTANCE instance) {
+    return CreateWindowExW(
+        extendedStyle, className, text, WS_CHILD | WS_VISIBLE | style,
+        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+}
+} // namespace
+
+class AppWindow::DeviceNotifier final : public IMMNotificationClient {
 public:
     explicit DeviceNotifier(HWND window) : window_(window) {}
 
@@ -113,21 +142,6 @@ private:
     LONG references_ = 1;
 };
 
-namespace {
-HWND MakeControl(
-    DWORD extendedStyle,
-    const wchar_t* className,
-    const wchar_t* text,
-    DWORD style,
-    int id,
-    HWND parent,
-    HINSTANCE instance) {
-    return CreateWindowExW(
-        extendedStyle, className, text, WS_CHILD | WS_VISIBLE | style,
-        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
-}
-}
-
 AppWindow::~AppWindow() {
     engine_.Stop();
     DeleteObject(font_);
@@ -149,7 +163,7 @@ bool AppWindow::Create(HINSTANCE instance) {
     }
 
     dpi_ = GetDpiForSystem();
-    RECT rectangle{0, 0, Scale(360), Scale(280)};
+    RECT rectangle{0, 0, Scale(kClientWidth), Scale(kClientHeight)};
     AdjustWindowRectExForDpi(
         &rectangle,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -177,8 +191,10 @@ int AppWindow::Run(int showCommand) {
     UpdateWindow(window_);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+        if (!IsDialogMessageW(window_, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
     }
     return static_cast<int>(message.wParam);
 }
@@ -215,23 +231,38 @@ LRESULT AppWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_HSCROLL:
         if (reinterpret_cast<HWND>(lParam) == volumeSlider_) {
-            UpdateVolume();
+            const UINT code = LOWORD(wParam);
+            const bool persist = (code == TB_ENDTRACK || code == TB_THUMBPOSITION ||
+                code == TB_PAGEUP || code == TB_PAGEDOWN || code == TB_LINEUP ||
+                code == TB_LINEDOWN || code == TB_TOP || code == TB_BOTTOM);
+            UpdateVolume(persist);
+        }
+        return 0;
+    case WM_TIMER:
+        if (wParam == kMeterTimerId) {
+            OnTimer();
         }
         return 0;
     case kAudioMessage: {
         std::unique_ptr<AudioMessage> event(reinterpret_cast<AudioMessage*>(lParam));
         if (event->state == AudioState::Error) {
+            StopMeterTimer();
             engine_.Stop();
             running_ = false;
             SetRunningUi(false);
+            UpdateFooter(true);
             SetStatus(event->text, 2);
         } else if (event->state == AudioState::Running) {
             running_ = true;
             SetRunningUi(true);
+            StartMeterTimer();
+            UpdateFooter(true);
             SetStatus(event->text, 1);
         } else {
+            StopMeterTimer();
             running_ = false;
             SetRunningUi(false);
+            UpdateFooter(true);
             if (statusKind_ != 2) {
                 SetStatus(L"已停止", 0);
             }
@@ -257,6 +288,7 @@ LRESULT AppWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         RECT dot{Scale(24), Scale(23), Scale(32), Scale(31)};
         FillRect(dc, &dot, brush);
         DeleteObject(brush);
+
         HPEN pen = CreatePen(PS_SOLID, 1, kBorder);
         HGDIOBJ oldPen = SelectObject(dc, pen);
         HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
@@ -265,6 +297,8 @@ LRESULT AppWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         SelectObject(dc, oldPen);
         SelectObject(dc, oldBrush);
         DeleteObject(pen);
+
+        DrawMeter(dc);
         EndPaint(window_, &paint);
         return 0;
     }
@@ -272,7 +306,13 @@ LRESULT AppWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         HDC dc = reinterpret_cast<HDC>(wParam);
         SetBkMode(dc, TRANSPARENT);
         const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
-        SetTextColor(dc, id == kFooter || id == kInputLabel || id == kVolumeLabel ? kMuted : kText);
+        if (id == kFooter) {
+            SetTextColor(dc, footerWarning_ ? kError : kMuted);
+        } else if (id == kInputLabel || id == kVolumeLabel) {
+            SetTextColor(dc, kMuted);
+        } else {
+            SetTextColor(dc, kText);
+        }
         return reinterpret_cast<LRESULT>(backgroundBrush_);
     }
     case WM_CTLCOLORLISTBOX:
@@ -342,6 +382,7 @@ LRESULT AppWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         dpi_ = HIWORD(wParam);
         UpdateFonts();
         Layout();
+        InvalidateRect(window_, nullptr, TRUE);
         return 0;
     }
     case WM_CLOSE:
@@ -357,7 +398,22 @@ LRESULT AppWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
 }
 
 void AppWindow::OnCreate() {
-    dpi_ = GetDpiForWindow(window_);
+    const UINT windowDpi = GetDpiForWindow(window_);
+    if (windowDpi != dpi_ && windowDpi > 0) {
+        dpi_ = windowDpi;
+        RECT rectangle{0, 0, Scale(kClientWidth), Scale(kClientHeight)};
+        AdjustWindowRectExForDpi(
+            &rectangle,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            FALSE,
+            0,
+            dpi_);
+        SetWindowPos(window_, nullptr, 0, 0,
+            rectangle.right - rectangle.left,
+            rectangle.bottom - rectangle.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
     backgroundBrush_ = CreateSolidBrush(kBackground);
     controlBrush_ = CreateSolidBrush(kControl);
     BOOL dark = TRUE;
@@ -365,10 +421,18 @@ void AppWindow::OnCreate() {
         DwmSetWindowAttribute(window_, 19, &dark, sizeof(dark));
     }
 
+    const settings::AppSettings loaded = settings::LoadSettings();
+    rememberedInputId_ = loaded.inputId;
+    volumePercent_ = loaded.volumePercent;
+    gateEnabled_ = loaded.noiseGate;
+
+    wchar_t volumeText[16];
+    std::swprintf(volumeText, 16, L"%d%%", volumePercent_);
+
     statusText_ = MakeControl(0, L"STATIC", L"正在准备", SS_LEFT, kStatus, window_, instance_);
     inputLabel_ = MakeControl(0, L"STATIC", L"麦克风", SS_LEFT, kInputLabel, window_, instance_);
     volumeLabel_ = MakeControl(0, L"STATIC", L"监听音量", SS_LEFT, kVolumeLabel, window_, instance_);
-    volumeValue_ = MakeControl(0, L"STATIC", L"50%", SS_RIGHT, kVolumeValue, window_, instance_);
+    volumeValue_ = MakeControl(0, L"STATIC", volumeText, SS_RIGHT, kVolumeValue, window_, instance_);
     footerText_ = MakeControl(0, L"STATIC", L"共享低延迟 · 请使用耳机", SS_LEFT, kFooter, window_, instance_);
     deviceCombo_ = MakeControl(0, WC_COMBOBOXW, nullptr, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, kDevice, window_, instance_);
     volumeSlider_ = MakeControl(0, TRACKBAR_CLASSW, nullptr, TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, kVolume, window_, instance_);
@@ -378,26 +442,29 @@ void AppWindow::OnCreate() {
     SetWindowTheme(deviceCombo_, L"DarkMode_CFD", nullptr);
     SetWindowTheme(volumeSlider_, L"DarkMode_Explorer", nullptr);
     SendMessageW(volumeSlider_, TBM_SETRANGE, TRUE, MAKELONG(0, 800));
-    SendMessageW(volumeSlider_, TBM_SETPOS, TRUE, 50);
+    SendMessageW(volumeSlider_, TBM_SETPOS, TRUE, volumePercent_);
+    SendMessageW(gateCheck_, BM_SETCHECK, gateEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
+    engine_.SetVolume(static_cast<float>(volumePercent_) / 100.0f);
+    engine_.SetNoiseGateEnabled(gateEnabled_);
     SendMessageW(deviceCombo_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), Scale(24));
+
     UpdateFonts();
     Layout();
+    UpdateFooter(true);
 
-    DeviceNotifier* notifier = new DeviceNotifier(window_);
-    IMMDeviceEnumerator* enumerator = nullptr;
+    ComPtr<IMMDeviceEnumerator> enumerator;
     HRESULT result = CoCreateInstance(
         __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-        __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+        __uuidof(IMMDeviceEnumerator), enumerator.AddressOf());
     if (SUCCEEDED(result)) {
-        result = enumerator->RegisterEndpointNotificationCallback(notifier);
-        enumerator->Release();
+        ComPtr<DeviceNotifier> notifier;
+        notifier.Attach(new DeviceNotifier(window_));
+        result = enumerator->RegisterEndpointNotificationCallback(notifier.Get());
+        if (SUCCEEDED(result)) {
+            notifier_ = notifier.Detach();
+        }
     }
-    if (SUCCEEDED(result)) {
-        notifier_ = notifier;
-    } else {
-        notifier->Release();
-    }
-    rememberedInputId_ = LoadRememberedInputId();
+
     RefreshDevices();
     if (!notifier_) {
         SetStatus(L"无法监视音频设备变化，已禁用监听", 2);
@@ -412,18 +479,50 @@ void AppWindow::OnCommand(int id) {
         gateEnabled_ = !gateEnabled_;
         SendMessageW(gateCheck_, BM_SETCHECK, gateEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
         engine_.SetNoiseGateEnabled(gateEnabled_);
+        PersistSettings();
         InvalidateRect(gateCheck_, nullptr, FALSE);
     }
 }
 
+void AppWindow::OnTimer() {
+    if (!running_) {
+        StopMeterTimer();
+        return;
+    }
+
+    const float peak = engine_.TakeInputPeak();
+    const float targetLevel = PeakToMeterLevel(peak);
+    if (targetLevel >= meterLevel_) {
+        meterLevel_ = targetLevel;
+    } else {
+        meterLevel_ *= 0.82f;
+        if (meterLevel_ < 0.005f) {
+            meterLevel_ = 0.0f;
+        }
+    }
+    if (peak >= meterPeak_) {
+        meterPeak_ = peak;
+    } else {
+        meterPeak_ *= 0.85f;
+        if (meterPeak_ < 0.005f) {
+            meterPeak_ = 0.0f;
+        }
+    }
+
+    const RECT meter = MeterRect();
+    InvalidateRect(window_, &meter, FALSE);
+    UpdateFooter(false);
+}
+
 void AppWindow::OnDestroy() {
+    StopMeterTimer();
+    PersistSettings();
     if (notifier_) {
-        IMMDeviceEnumerator* enumerator = nullptr;
+        ComPtr<IMMDeviceEnumerator> enumerator;
         if (SUCCEEDED(CoCreateInstance(
                 __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator)))) {
+                __uuidof(IMMDeviceEnumerator), enumerator.AddressOf()))) {
             enumerator->UnregisterEndpointNotificationCallback(notifier_);
-            enumerator->Release();
         }
         notifier_->Release();
         notifier_ = nullptr;
@@ -514,30 +613,37 @@ void AppWindow::ToggleListening() {
     EnableWindow(startButton_, FALSE);
     SetWindowTextW(startButton_, L"启动中…");
     SetStatus(L"正在启动音频", 0);
-    std::wstring error;
-    engine_.SetVolume(static_cast<float>(SendMessageW(volumeSlider_, TBM_GETPOS, 0, 0)) / 100.0f);
+    std::wstring statusOrError;
+    volumePercent_ = static_cast<int>(SendMessageW(volumeSlider_, TBM_GETPOS, 0, 0));
+    engine_.SetVolume(static_cast<float>(volumePercent_) / 100.0f);
     engine_.SetNoiseGateEnabled(gateEnabled_);
     activeInputId_ = devices_[index].id;
-    if (engine_.Start(activeInputId_, AudioEvent, this, error)) {
+    if (engine_.Start(activeInputId_, AudioEvent, this, statusOrError)) {
         rememberedInputId_ = activeInputId_;
-        SaveRememberedInputId(rememberedInputId_);
+        PersistSettings();
         running_ = true;
         SetRunningUi(true);
-        SetStatus(L"正在监听", 1);
+        StartMeterTimer();
+        UpdateFooter(true);
+        SetStatus(statusOrError, 1);
     } else {
         activeInputId_.clear();
         running_ = false;
+        StopMeterTimer();
         SetRunningUi(false);
-        SetStatus(error, 2);
+        UpdateFooter(true);
+        SetStatus(statusOrError, 2);
     }
 }
 
 void AppWindow::StopListening() {
     EnableWindow(startButton_, FALSE);
+    StopMeterTimer();
     engine_.Stop();
     running_ = false;
     activeInputId_.clear();
     SetRunningUi(false);
+    UpdateFooter(true);
     RefreshDevices();
     SetStatus(L"已停止", 0);
 }
@@ -556,13 +662,98 @@ void AppWindow::SetStatus(const std::wstring& text, int kind) {
     InvalidateRect(window_, nullptr, FALSE);
 }
 
-void AppWindow::UpdateVolume() {
-    const int volume = static_cast<int>(SendMessageW(volumeSlider_, TBM_GETPOS, 0, 0));
+void AppWindow::UpdateVolume(bool persist) {
+    volumePercent_ = static_cast<int>(SendMessageW(volumeSlider_, TBM_GETPOS, 0, 0));
     wchar_t text[16];
-    swprintf(text, 16, L"%d%%", volume);
+    std::swprintf(text, 16, L"%d%%", volumePercent_);
     SetWindowTextW(volumeValue_, text);
-    engine_.SetVolume(static_cast<float>(volume) / 100.0f);
+    engine_.SetVolume(static_cast<float>(volumePercent_) / 100.0f);
+    if (persist) {
+        PersistSettings();
+    }
     InvalidateRect(volumeSlider_, nullptr, FALSE);
+}
+
+void AppWindow::PersistSettings() {
+    settings::SaveSettings(settings::AppSettings{rememberedInputId_, volumePercent_, gateEnabled_});
+}
+
+void AppWindow::StartMeterTimer() {
+    if (!meterTimerActive_) {
+        meterTimerActive_ = (SetTimer(window_, kMeterTimerId, kMeterIntervalMs, nullptr) != 0);
+    }
+}
+
+void AppWindow::StopMeterTimer() {
+    if (meterTimerActive_) {
+        KillTimer(window_, kMeterTimerId);
+        meterTimerActive_ = false;
+    }
+    meterLevel_ = 0.0f;
+    meterPeak_ = 0.0f;
+    if (window_) {
+        const RECT meter = MeterRect();
+        InvalidateRect(window_, &meter, FALSE);
+    }
+}
+
+void AppWindow::UpdateFooter(bool force) {
+    std::wstring text = L"共享低延迟 · 请使用耳机";
+    bool warning = false;
+    if (running_) {
+        const MicHealth health = engine_.GetMicHealth();
+        if (health.muted) {
+            text = L"警告：Windows 麦克风已静音";
+            warning = true;
+        } else if (health.volumePercent >= 0) {
+            wchar_t buffer[64];
+            std::swprintf(buffer, 64, L"系统麦 %d%% · 共享低延迟 · 请使用耳机", health.volumePercent);
+            text = buffer;
+        }
+    }
+    if (force || text != lastFooterText_ || warning != footerWarning_) {
+        lastFooterText_ = text;
+        footerWarning_ = warning;
+        SetWindowTextW(footerText_, text.c_str());
+        InvalidateRect(footerText_, nullptr, TRUE);
+    }
+}
+
+RECT AppWindow::MeterRect() const {
+    return RECT{Scale(24), Scale(122), Scale(336), Scale(128)};
+}
+
+void AppWindow::DrawMeter(HDC dc) {
+    const RECT bar = MeterRect();
+    const int width = bar.right - bar.left;
+    const int height = bar.bottom - bar.top;
+    const int radius = std::min(Scale(4), height);
+
+    HBRUSH trackBrush = CreateSolidBrush(kControl);
+    HPEN trackPen = CreatePen(PS_SOLID, 1, kControl);
+    HGDIOBJ oldBrush = SelectObject(dc, trackBrush);
+    HGDIOBJ oldPen = SelectObject(dc, trackPen);
+    RoundRect(dc, bar.left, bar.top, bar.right, bar.bottom, radius, radius);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(trackBrush);
+    DeleteObject(trackPen);
+
+    if (meterLevel_ <= 0.005f) {
+        return;
+    }
+
+    const int fillWidth = std::max(height, static_cast<int>(std::lround(width * std::clamp(meterLevel_, 0.0f, 1.0f))));
+    const COLORREF fillColor = meterPeak_ >= 0.95f ? kError : meterPeak_ >= 0.7f ? kWarning : kAccent;
+    HBRUSH fillBrush = CreateSolidBrush(fillColor);
+    HPEN fillPen = CreatePen(PS_SOLID, 1, fillColor);
+    oldBrush = SelectObject(dc, fillBrush);
+    oldPen = SelectObject(dc, fillPen);
+    RoundRect(dc, bar.left, bar.top, std::min(bar.right, bar.left + fillWidth), bar.bottom, radius, radius);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(fillBrush);
+    DeleteObject(fillPen);
 }
 
 void AppWindow::UpdateFonts() {
@@ -591,12 +782,13 @@ void AppWindow::Layout() {
     SetWindowPos(statusText_, nullptr, Scale(42), Scale(18), Scale(294), Scale(22), SWP_NOZORDER);
     SetWindowPos(inputLabel_, nullptr, Scale(24), Scale(61), Scale(312), Scale(18), SWP_NOZORDER);
     SetWindowPos(deviceCombo_, nullptr, Scale(24), Scale(82), Scale(312), Scale(180), SWP_NOZORDER);
-    SetWindowPos(volumeLabel_, nullptr, Scale(24), Scale(121), Scale(180), Scale(18), SWP_NOZORDER);
-    SetWindowPos(volumeValue_, nullptr, Scale(268), Scale(118), Scale(68), Scale(22), SWP_NOZORDER);
-    SetWindowPos(volumeSlider_, nullptr, Scale(20), Scale(142), Scale(320), Scale(25), SWP_NOZORDER);
-    SetWindowPos(gateCheck_, nullptr, Scale(24), Scale(177), Scale(180), Scale(24), SWP_NOZORDER);
-    SetWindowPos(startButton_, nullptr, Scale(24), Scale(213), Scale(312), Scale(38), SWP_NOZORDER);
-    SetWindowPos(footerText_, nullptr, Scale(24), Scale(259), Scale(312), Scale(16), SWP_NOZORDER);
+    // Input level meter sits at y = 122..128 (drawn in WM_PAINT).
+    SetWindowPos(volumeLabel_, nullptr, Scale(24), Scale(143), Scale(180), Scale(18), SWP_NOZORDER);
+    SetWindowPos(volumeValue_, nullptr, Scale(268), Scale(140), Scale(68), Scale(22), SWP_NOZORDER);
+    SetWindowPos(volumeSlider_, nullptr, Scale(20), Scale(164), Scale(320), Scale(25), SWP_NOZORDER);
+    SetWindowPos(gateCheck_, nullptr, Scale(24), Scale(199), Scale(180), Scale(24), SWP_NOZORDER);
+    SetWindowPos(startButton_, nullptr, Scale(24), Scale(235), Scale(312), Scale(38), SWP_NOZORDER);
+    SetWindowPos(footerText_, nullptr, Scale(24), Scale(281), Scale(312), Scale(16), SWP_NOZORDER);
 }
 
 void AppWindow::DrawItem(const DRAWITEMSTRUCT& item) {

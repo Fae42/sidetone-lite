@@ -2,6 +2,9 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <cstdio>
+
 namespace settings {
 std::wstring GetSettingsPath() {
     wchar_t path[MAX_PATH];
@@ -17,23 +20,39 @@ std::wstring GetSettingsPath() {
     return executable.substr(0, separator + 1) + L"Jianting.ini";
 }
 
-std::wstring LoadRememberedInputId() {
+AppSettings LoadSettings() {
+    AppSettings result;
     const std::wstring path = GetSettingsPath();
     if (path.empty()) {
-        return {};
+        return result;
     }
+
     wchar_t id[2048];
     const DWORD length = GetPrivateProfileStringW(L"Audio", L"LastInputId", L"", id, 2048, path.c_str());
-    if (length == 0 || length >= 2047) {
-        return {};
+    if (length > 0 && length < 2047) {
+        result.inputId.assign(id, length);
     }
-    return std::wstring(id, length);
+
+    const int rawVolume = static_cast<int>(GetPrivateProfileIntW(L"Audio", L"Volume", 50, path.c_str()));
+    result.volumePercent = std::clamp(rawVolume, 0, 800);
+
+    const UINT rawGate = GetPrivateProfileIntW(L"Audio", L"NoiseGate", 0, path.c_str());
+    result.noiseGate = (rawGate != 0);
+    return result;
 }
 
-void SaveRememberedInputId(const std::wstring& id) {
+void SaveSettings(const AppSettings& value) {
     const std::wstring path = GetSettingsPath();
-    if (!id.empty() && !path.empty()) {
-        WritePrivateProfileStringW(L"Audio", L"LastInputId", id.c_str(), path.c_str());
+    if (path.empty()) {
+        return;
     }
+    if (!value.inputId.empty()) {
+        WritePrivateProfileStringW(L"Audio", L"LastInputId", value.inputId.c_str(), path.c_str());
+    }
+
+    wchar_t volumeText[16];
+    std::swprintf(volumeText, 16, L"%d", std::clamp(value.volumePercent, 0, 800));
+    WritePrivateProfileStringW(L"Audio", L"Volume", volumeText, path.c_str());
+    WritePrivateProfileStringW(L"Audio", L"NoiseGate", value.noiseGate ? L"1" : L"0", path.c_str());
 }
-}
+} // namespace settings

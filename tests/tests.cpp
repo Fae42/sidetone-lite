@@ -1,6 +1,8 @@
-#include "settings.h"
+#include "audio_pipeline.h"
 #include "dsp.h"
+#include "settings.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -25,13 +27,35 @@ struct ConfigCleanup {
         } \
     } while (false)
 
-bool TestIniRoundTrip() {
+bool TestSettingsRoundTripAndClamping() {
     ConfigCleanup cleanup;
-    CHECK(settings::LoadRememberedInputId().empty());
-    settings::SaveRememberedInputId(L"device-test-id");
-    CHECK(settings::LoadRememberedInputId() == L"device-test-id");
-    settings::SaveRememberedInputId(L"");
-    CHECK(settings::LoadRememberedInputId() == L"device-test-id");
+
+    // Missing file returns defaults.
+    const settings::AppSettings defaults = settings::LoadSettings();
+    CHECK(defaults.inputId.empty());
+    CHECK(defaults.volumePercent == 50);
+    CHECK(!defaults.noiseGate);
+
+    // Full save & load round trip.
+    settings::SaveSettings({L"device-test-id", 135, true});
+    const settings::AppSettings loaded = settings::LoadSettings();
+    CHECK(loaded.inputId == L"device-test-id");
+    CHECK(loaded.volumePercent == 135);
+    CHECK(loaded.noiseGate);
+
+    // Empty inputId does not erase previously saved LastInputId; volume clamps to [0, 800].
+    settings::SaveSettings({L"", 999, false});
+    const settings::AppSettings clampedHigh = settings::LoadSettings();
+    CHECK(clampedHigh.inputId == L"device-test-id");
+    CHECK(clampedHigh.volumePercent == 800);
+    CHECK(!clampedHigh.noiseGate);
+
+    settings::SaveSettings({L"", -42, true});
+    const settings::AppSettings clampedLow = settings::LoadSettings();
+    CHECK(clampedLow.inputId == L"device-test-id");
+    CHECK(clampedLow.volumePercent == 0);
+    CHECK(clampedLow.noiseGate);
+
     return true;
 }
 
@@ -96,20 +120,128 @@ bool TestNoiseGateClosesOpensAndBypassesSmoothly() {
     return true;
 }
 
+bool TestPipelineNoStickyAttenuationAfterLoudShout() {
+    const PcmFormat format{SampleKind::Float32, 48000, 1};
+    AudioPipeline pipeline;
+    pipeline.Configure(format, format, 240, 1.0f);
+
+    // Push normal speech (0.25) and verify priming + unity output.
+    const std::vector<float> normal(480, 0.25f);
+    std::vector<float> rendered(480, 0.0f);
+    const float peakNormal = pipeline.PushCapture(
+        reinterpret_cast<const BYTE*>(normal.data()), normal.size(), false);
+    CHECK(std::abs(peakNormal - 0.25f) < 0.0001f);
+    CHECK(pipeline.IsPrimed() == false);
+    const size_t readNormal = pipeline.PullRender(
+        reinterpret_cast<BYTE*>(rendered.data()), 240, 1.0f, false);
+    CHECK(readNormal == 240);
+    CHECK(pipeline.IsPrimed());
+    CHECK(std::abs(rendered[120] - 0.25f) < 0.001f);
+
+    // Push an extreme loud shout (4.0f) — soft clipper must bound output without latching gain down.
+    const std::vector<float> shout(480, 4.0f);
+    const float peakShout = pipeline.PushCapture(
+        reinterpret_cast<const BYTE*>(shout.data()), shout.size(), false);
+    CHECK(std::abs(peakShout - 4.0f) < 0.0001f);
+    for (int i = 0; i < 4; ++i) {
+        pipeline.PullRender(reinterpret_cast<BYTE*>(rendered.data()), 240, 1.0f, true);
+        pipeline.PushCapture(reinterpret_cast<const BYTE*>(shout.data()), 240, false);
+    }
+    CHECK(std::abs(rendered[120] - 1.0f) < 0.001f);
+
+    // Immediately return to normal speech (0.25f) — output must recover to full 0.25f.
+    for (int i = 0; i < 6; ++i) {
+        pipeline.PushCapture(reinterpret_cast<const BYTE*>(normal.data()), 240, false);
+        pipeline.PullRender(reinterpret_cast<BYTE*>(rendered.data()), 240, 1.0f, true);
+    }
+    CHECK(std::abs(rendered[120] - 0.25f) < 0.001f);
+    CHECK(std::abs(pipeline.CurrentGain() - 1.0f) < 0.0001f);
+    return true;
+}
+
+bool TestPipelineDiscontinuityAndUnderrunReprime() {
+    const PcmFormat format{SampleKind::Float32, 48000, 1};
+    AudioPipeline pipeline;
+    pipeline.Configure(format, format, 240, 1.0f);
+
+    const std::vector<float> tone(480, 0.3f);
+    pipeline.PushCapture(reinterpret_cast<const BYTE*>(tone.data()), tone.size(), false);
+    std::vector<float> out(480, 1.0f);
+    CHECK(pipeline.PullRender(reinterpret_cast<BYTE*>(out.data()), 240, 1.0f, false) == 240);
+    CHECK(pipeline.IsPrimed());
+
+    // Simulate discontinuity and drain buffer completely to force underrun + re-prime.
+    pipeline.OnCaptureDiscontinuity();
+    pipeline.PullRender(reinterpret_cast<BYTE*>(out.data()), 480, 1.0f, false);
+    const size_t emptyRead = pipeline.PullRender(reinterpret_cast<BYTE*>(out.data()), 240, 1.0f, false);
+    CHECK(emptyRead == 0);
+    CHECK(!pipeline.IsPrimed());
+    CHECK(out[0] == 0.0f && out[239] == 0.0f);
+
+    // Pushing new audio should re-prime cleanly.
+    pipeline.PushCapture(reinterpret_cast<const BYTE*>(tone.data()), tone.size(), false);
+    CHECK(pipeline.PullRender(reinterpret_cast<BYTE*>(out.data()), 240, 1.0f, false) == 240);
+    CHECK(pipeline.IsPrimed());
+    CHECK(std::abs(out[120] - 0.3f) < 0.001f);
+    return true;
+}
+
+bool TestPipelineChannelMixingAndSilentFlag() {
+    // Mono capture -> stereo render.
+    {
+        const PcmFormat mono{SampleKind::Float32, 48000, 1};
+        const PcmFormat stereo{SampleKind::Float32, 48000, 2};
+        AudioPipeline pipeline;
+        pipeline.Configure(mono, stereo, 128, 1.0f);
+
+        const std::vector<float> in(256, 0.4f);
+        CHECK(std::abs(pipeline.PushCapture(reinterpret_cast<const BYTE*>(in.data()), 256, false) - 0.4f) < 0.0001f);
+        std::vector<float> out(256 * 2, 0.0f);
+        CHECK(pipeline.PullRender(reinterpret_cast<BYTE*>(out.data()), 128, 1.0f, false) == 128);
+        CHECK(std::abs(out[128] - 0.4f) < 0.001f);
+        CHECK(std::abs(out[129] - 0.4f) < 0.001f);
+
+        // Silent packet reports 0 peak.
+        CHECK(pipeline.PushCapture(reinterpret_cast<const BYTE*>(in.data()), 128, true) == 0.0f);
+    }
+
+    // Stereo capture -> mono render.
+    {
+        const PcmFormat stereo{SampleKind::Float32, 48000, 2};
+        const PcmFormat mono{SampleKind::Float32, 48000, 1};
+        AudioPipeline pipeline;
+        pipeline.Configure(stereo, mono, 128, 1.0f);
+
+        std::vector<float> in(256 * 2);
+        for (size_t i = 0; i < 256; ++i) {
+            in[i * 2] = 0.6f;
+            in[i * 2 + 1] = 0.2f;
+        }
+        CHECK(std::abs(pipeline.PushCapture(reinterpret_cast<const BYTE*>(in.data()), 256, false) - 0.6f) < 0.0001f);
+        std::vector<float> out(256, 0.0f);
+        CHECK(pipeline.PullRender(reinterpret_cast<BYTE*>(out.data()), 128, 1.0f, false) == 128);
+        CHECK(std::abs(out[64] - 0.4f) < 0.001f);
+    }
+    return true;
+}
+
 using TestFunction = bool (*)();
 struct NamedTest {
     const char* name;
     TestFunction run;
 };
-}
+} // namespace
 
 int main() {
     const NamedTest tests[] = {
-        {"INI round trip", TestIniRoundTrip},
+        {"settings round trip and clamping", TestSettingsRoundTripAndClamping},
         {"192 to 48 kHz across packets", TestHighRateResamplingAcrossPackets},
         {"ring buffer overflow and silence", TestRingBufferDropsOldestAndPadsSilence},
         {"soft clip boundaries", TestSoftClipPreservesNormalAndBoundsPeaks},
         {"noise gate transitions", TestNoiseGateClosesOpensAndBypassesSmoothly},
+        {"pipeline recovers cleanly after loud shout", TestPipelineNoStickyAttenuationAfterLoudShout},
+        {"pipeline discontinuity and underrun re-prime", TestPipelineDiscontinuityAndUnderrunReprime},
+        {"pipeline channel mixing and silent flag", TestPipelineChannelMixingAndSilentFlag},
     };
     int failures = 0;
     for (const auto& test : tests) {

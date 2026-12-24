@@ -1,0 +1,24 @@
+name: Feature Request / 功能建议
+description: Suggest a lightweight improvement that fits Sidetone Lite's design goals.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Sidetone Lite 坚持单文件、原生、低延迟、低占用的定位（不做录音、AI 持续降噪、虚拟声卡或后台服务）。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 场景与痛点 / Problem
+      description: 描述你遇到的具体使用场景或问题。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案 / Proposal
+      description: 希望软件如何改进？
+    validations:
+      required: true

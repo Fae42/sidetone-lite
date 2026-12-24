@@ -16,6 +16,8 @@ $output = Join-Path $outputDirectory 'JiantingTests.exe'
 $arguments = @(
     '-std=c++20',
     '-Os',
+    '-Wall',
+    '-Wextra',
     '-DUNICODE',
     '-D_UNICODE',
     '-DWIN32_LEAN_AND_MEAN',
@@ -31,6 +33,7 @@ $arguments = @(
     (Join-Path $root 'src'),
     (Join-Path $root 'tests/tests.cpp'),
     (Join-Path $root 'src/dsp.cpp'),
+    (Join-Path $root 'src/audio_pipeline.cpp'),
     (Join-Path $root 'src/settings.cpp'),
     '-Wl,--gc-sections',
     '-Wl,-s',

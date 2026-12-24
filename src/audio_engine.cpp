@@ -1,10 +1,12 @@
 #include "audio_engine.h"
 
-#include "dsp.h"
+#include "audio_pipeline.h"
+#include "com_utils.h"
 
 #include <windows.h>
 #include <audioclient.h>
 #include <avrt.h>
+#include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <mmdeviceapi.h>
 #include <propidl.h>
@@ -15,77 +17,54 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
-#include <cstring>
 #include <mutex>
 #include <thread>
-#include <utility>
 
 namespace {
-template <typename T>
-class ComPtr {
+class EndpointVolumeWatcher final : public IAudioEndpointVolumeCallback {
 public:
-    ComPtr() = default;
-    ~ComPtr() { Reset(); }
-    ComPtr(const ComPtr&) = delete;
-    ComPtr& operator=(const ComPtr&) = delete;
+    EndpointVolumeWatcher(std::atomic<int>& volumePercent, std::atomic<bool>& muted) noexcept
+        : volumePercent_(volumePercent), muted_(muted) {}
 
-    T* Get() const { return value_; }
-    class Address {
-    public:
-        explicit Address(ComPtr* owner) : owner_(owner) {}
-        operator T**() const { return &owner_->value_; }
-        operator void**() const { return reinterpret_cast<void**>(&owner_->value_); }
-
-    private:
-        ComPtr* owner_;
-    };
-
-    Address AddressOf() {
-        Reset();
-        return Address(this);
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&references_));
     }
-    T* operator->() const { return value_; }
-    explicit operator bool() const { return value_ != nullptr; }
 
-    void Reset() {
-        if (value_) {
-            value_->Release();
-            value_ = nullptr;
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG count = static_cast<ULONG>(InterlockedDecrement(&references_));
+        if (count == 0) {
+            delete this;
         }
+        return count;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** object) override {
+        if (!object) {
+            return E_POINTER;
+        }
+        if (id == __uuidof(IUnknown) || id == __uuidof(IAudioEndpointVolumeCallback)) {
+            *object = static_cast<IAudioEndpointVolumeCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA data) override {
+        if (data) {
+            const int percent = static_cast<int>(std::lround(std::clamp(data->fMasterVolume, 0.0f, 1.0f) * 100.0f));
+            volumePercent_.store(percent, std::memory_order_relaxed);
+            muted_.store(data->bMuted != FALSE, std::memory_order_relaxed);
+        }
+        return S_OK;
     }
 
 private:
-    T* value_ = nullptr;
+    std::atomic<int>& volumePercent_;
+    std::atomic<bool>& muted_;
+    LONG references_ = 1;
 };
-
-class ComApartment {
-public:
-    ComApartment() {
-        result_ = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        uninitialize_ = SUCCEEDED(result_);
-    }
-    ~ComApartment() {
-        if (uninitialize_) {
-            CoUninitialize();
-        }
-    }
-    bool usable() const { return SUCCEEDED(result_) || result_ == RPC_E_CHANGED_MODE; }
-    HRESULT result() const { return result_; }
-
-private:
-    HRESULT result_ = E_FAIL;
-    bool uninitialize_ = false;
-};
-
-std::wstring HresultText(HRESULT result) {
-    wchar_t text[32];
-    swprintf(text, 32, L"0x%08lX", static_cast<unsigned long>(result));
-    return text;
-}
-
-std::wstring MakeError(const wchar_t* operation, HRESULT result) {
-    return std::wstring(operation) + L"（" + HresultText(result) + L"）";
-}
 
 struct StreamResources {
     ComPtr<IMMDeviceEnumerator> enumerator;
@@ -95,45 +74,55 @@ struct StreamResources {
     ComPtr<IAudioClient3> renderClient;
     ComPtr<IAudioCaptureClient> capture;
     ComPtr<IAudioRenderClient> render;
-    WAVEFORMATEX* captureFormat = nullptr;
-    WAVEFORMATEX* renderFormat = nullptr;
-    HANDLE captureEvent = nullptr;
-    HANDLE renderEvent = nullptr;
+    ComPtr<IAudioEndpointVolume> endpointVolume;
+    ComPtr<EndpointVolumeWatcher> volumeWatcher;
+    bool volumeCallbackRegistered = false;
+    CoTaskMemPtr<WAVEFORMATEX> captureFormat;
+    CoTaskMemPtr<WAVEFORMATEX> renderFormat;
+    UniqueHandle captureEvent;
+    UniqueHandle renderEvent;
     HANDLE mmcss = nullptr;
     bool captureStarted = false;
     bool renderStarted = false;
 
     ~StreamResources() {
-        if (captureStarted) {
+        if (captureStarted && captureClient) {
             captureClient->Stop();
         }
-        if (renderStarted) {
+        if (renderStarted && renderClient) {
             renderClient->Stop();
         }
+        if (volumeCallbackRegistered && endpointVolume && volumeWatcher) {
+            endpointVolume->UnregisterControlChangeNotify(volumeWatcher.Get());
+            volumeCallbackRegistered = false;
+        }
+        volumeWatcher.Reset();
+        endpointVolume.Reset();
         if (mmcss) {
             AvRevertMmThreadCharacteristics(mmcss);
+            mmcss = nullptr;
         }
-        if (captureEvent) {
-            CloseHandle(captureEvent);
-        }
-        if (renderEvent) {
-            CloseHandle(renderEvent);
-        }
-        CoTaskMemFree(captureFormat);
-        CoTaskMemFree(renderFormat);
     }
 };
 
-UINT32 QueryLowestPeriod(IAudioClient3* client, const WAVEFORMATEX* format) {
+struct StreamInitResult {
+    HRESULT hr = E_FAIL;
+    UINT32 periodFrames = 0;
+    bool rawMode = false;
+    bool unsupportedFormat = false;
+    PcmFormat pcmFormat{};
+};
+
+HRESULT ApplyClientProperties(IAudioClient3* client, AUDIO_STREAM_CATEGORY category, bool raw) {
     AudioClientProperties properties{};
     properties.cbSize = sizeof(properties);
     properties.bIsOffload = FALSE;
-    properties.eCategory = AudioCategory_GameChat;
-    properties.Options = AUDCLNT_STREAMOPTIONS_NONE;
-    if (FAILED(client->SetClientProperties(&properties))) {
-        return 0;
-    }
+    properties.eCategory = category;
+    properties.Options = raw ? AUDCLNT_STREAMOPTIONS_RAW : AUDCLNT_STREAMOPTIONS_NONE;
+    return client->SetClientProperties(&properties);
+}
 
+UINT32 QueryLowestPeriod(IAudioClient3* client, const WAVEFORMATEX* format) {
     UINT32 defaultFrames = 0;
     UINT32 fundamentalFrames = 0;
     UINT32 minimumFrames = 0;
@@ -147,61 +136,148 @@ UINT32 QueryLowestPeriod(IAudioClient3* client, const WAVEFORMATEX* format) {
     if (period > maximumFrames) {
         period = maximumFrames / fundamentalFrames * fundamentalFrames;
     }
-    return period >= minimumFrames && period <= maximumFrames ? period : 0;
+    return (period >= minimumFrames && period <= maximumFrames) ? period : 0;
 }
 
-HRESULT InitializeAudioClient(
+StreamInitResult TryInitializeStream(
     IMMDevice* device,
     ComPtr<IAudioClient3>& client,
-    const WAVEFORMATEX* format,
-    UINT32& periodFrames) {
-    periodFrames = QueryLowestPeriod(client.Get(), format);
-    HRESULT result = S_OK;
-    if (periodFrames > 0) {
-        result = client->InitializeSharedAudioStream(
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK, periodFrames, format, nullptr);
-        if (SUCCEEDED(result)) {
-            return result;
+    CoTaskMemPtr<WAVEFORMATEX>& mixFormat,
+    AUDIO_STREAM_CATEGORY category,
+    bool rawMode) {
+    StreamInitResult outcome;
+    outcome.rawMode = rawMode;
+
+    // 1. Try low-period shared audio stream first.
+    outcome.hr = device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, client.AddressOf());
+    if (FAILED(outcome.hr)) {
+        return outcome;
+    }
+    outcome.hr = ApplyClientProperties(client.Get(), category, rawMode);
+    if (FAILED(outcome.hr)) {
+        client.Reset();
+        return outcome;
+    }
+    outcome.hr = client->GetMixFormat(mixFormat.AddressOf());
+    if (FAILED(outcome.hr)) {
+        client.Reset();
+        return outcome;
+    }
+    if (!DescribePcmFormat(*mixFormat, outcome.pcmFormat)) {
+        outcome.unsupportedFormat = true;
+        outcome.hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
+        client.Reset();
+        return outcome;
+    }
+
+    const UINT32 period = QueryLowestPeriod(client.Get(), mixFormat.Get());
+    if (period > 0) {
+        outcome.hr = client->InitializeSharedAudioStream(
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, mixFormat.Get(), nullptr);
+        if (SUCCEEDED(outcome.hr)) {
+            outcome.periodFrames = period;
+            return outcome;
         }
     }
 
+    // 2. Fallback to standard shared initialization keeping the same category & raw option.
     client.Reset();
-    periodFrames = 0;
-    result = device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, client.AddressOf());
-    if (FAILED(result)) {
-        return result;
+    mixFormat.Reset();
+    outcome.hr = device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, client.AddressOf());
+    if (FAILED(outcome.hr)) {
+        return outcome;
     }
-    return client->Initialize(
+    outcome.hr = ApplyClientProperties(client.Get(), category, rawMode);
+    if (FAILED(outcome.hr)) {
+        client.Reset();
+        return outcome;
+    }
+    outcome.hr = client->GetMixFormat(mixFormat.AddressOf());
+    if (FAILED(outcome.hr)) {
+        client.Reset();
+        return outcome;
+    }
+    if (!DescribePcmFormat(*mixFormat, outcome.pcmFormat)) {
+        outcome.unsupportedFormat = true;
+        outcome.hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
+        client.Reset();
+        return outcome;
+    }
+    outcome.hr = client->Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
         0,
         0,
-        format,
+        mixFormat.Get(),
         nullptr);
+    outcome.periodFrames = 0;
+    if (FAILED(outcome.hr)) {
+        client.Reset();
+    }
+    return outcome;
 }
+
+StreamInitResult InitializeCaptureStream(
+    IMMDevice* device,
+    ComPtr<IAudioClient3>& client,
+    CoTaskMemPtr<WAVEFORMATEX>& mixFormat) {
+    // Prefer RAW capture with AudioCategory_Other to bypass driver/OS voice APOs (AGC/AEC).
+    StreamInitResult outcome = TryInitializeStream(device, client, mixFormat, AudioCategory_Other, true);
+    if (SUCCEEDED(outcome.hr) || outcome.unsupportedFormat) {
+        return outcome;
+    }
+    // Graceful fallback: still use AudioCategory_Other (never AudioCategory_GameChat).
+    return TryInitializeStream(device, client, mixFormat, AudioCategory_Other, false);
 }
+
+StreamInitResult InitializeRenderStream(
+    IMMDevice* device,
+    ComPtr<IAudioClient3>& client,
+    CoTaskMemPtr<WAVEFORMATEX>& mixFormat) {
+    // Use AudioCategory_Other to avoid triggering Windows communications ducking.
+    return TryInitializeStream(device, client, mixFormat, AudioCategory_Other, false);
+}
+
+std::wstring FormatRunningStatus(UINT32 renderPeriod, uint32_t sampleRate, bool rawCapture) {
+    std::wstring status;
+    if (renderPeriod > 0 && sampleRate > 0) {
+        wchar_t text[64];
+        std::swprintf(text, 64, L"正在监听 · %.2f ms", 1000.0 * renderPeriod / sampleRate);
+        status = text;
+    } else {
+        status = L"正在监听 · 默认周期";
+    }
+    if (rawCapture) {
+        status += L" · 原始";
+    }
+    return status;
+}
+} // namespace
 
 struct AudioEngine::Impl {
     std::thread worker;
-    HANDLE stopEvent = nullptr;
+    UniqueHandle stopEvent;
     std::mutex mutex;
     std::condition_variable startCondition;
     bool startFinished = false;
     bool startSucceeded = false;
-    std::wstring startError;
+    std::wstring startMessage;
     AudioEventCallback callback = nullptr;
     void* context = nullptr;
     std::atomic<float> volume{0.5f};
     std::atomic<bool> noiseGate{false};
     std::atomic<bool> running{false};
+    std::atomic<float> inputPeak{0.0f};
+    std::atomic<int> micVolumePercent{-1};
+    std::atomic<bool> micMuted{false};
 
     ~Impl() { Stop(); }
 
-    void SignalStart(bool succeeded, const std::wstring& error = {}) {
+    void SignalStart(bool succeeded, const std::wstring& message = {}) {
         {
             std::lock_guard lock(mutex);
             startSucceeded = succeeded;
-            startError = error;
+            startMessage = message;
             startFinished = true;
         }
         startCondition.notify_one();
@@ -210,6 +286,47 @@ struct AudioEngine::Impl {
     void Notify(AudioState state, const std::wstring& message) {
         if (callback) {
             callback(state, message, context);
+        }
+    }
+
+    void RecordPeak(float peak) noexcept {
+        float current = inputPeak.load(std::memory_order_relaxed);
+        while (peak > current &&
+               !inputPeak.compare_exchange_weak(
+                   current, peak, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        }
+    }
+
+    void ResetTelemetry() noexcept {
+        inputPeak.store(0.0f, std::memory_order_relaxed);
+        micVolumePercent.store(-1, std::memory_order_relaxed);
+        micMuted.store(false, std::memory_order_relaxed);
+    }
+
+    void AttachMicHealthWatcher(StreamResources& resources) {
+        HRESULT hr = resources.captureDevice->Activate(
+            __uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, resources.endpointVolume.AddressOf());
+        if (FAILED(hr) || !resources.endpointVolume) {
+            return;
+        }
+
+        float level = 0.0f;
+        if (SUCCEEDED(resources.endpointVolume->GetMasterVolumeLevelScalar(&level))) {
+            const int percent = static_cast<int>(std::lround(std::clamp(level, 0.0f, 1.0f) * 100.0f));
+            micVolumePercent.store(percent, std::memory_order_relaxed);
+        }
+        BOOL muted = FALSE;
+        if (SUCCEEDED(resources.endpointVolume->GetMute(&muted))) {
+            micMuted.store(muted != FALSE, std::memory_order_relaxed);
+        }
+
+        resources.volumeWatcher.Attach(new EndpointVolumeWatcher(micVolumePercent, micMuted));
+        hr = resources.endpointVolume->RegisterControlChangeNotify(resources.volumeWatcher.Get());
+        if (SUCCEEDED(hr)) {
+            resources.volumeCallbackRegistered = true;
+        } else {
+            resources.volumeWatcher.Reset();
+            resources.endpointVolume.Reset();
         }
     }
 
@@ -245,14 +362,12 @@ struct AudioEngine::Impl {
         }
         for (UINT index = 0; index < count; ++index) {
             ComPtr<IMMDevice> device;
-            result = collection->Item(index, device.AddressOf());
-            if (FAILED(result)) {
+            if (FAILED(collection->Item(index, device.AddressOf()))) {
                 continue;
             }
 
-            wchar_t* id = nullptr;
-            result = device->GetId(&id);
-            if (FAILED(result)) {
+            CoTaskMemPtr<wchar_t> id;
+            if (FAILED(device->GetId(id.AddressOf())) || !id) {
                 continue;
             }
 
@@ -266,47 +381,52 @@ struct AudioEngine::Impl {
                 }
                 PropVariantClear(&value);
             }
-            devices.push_back({id, name});
-            CoTaskMemFree(id);
+            devices.push_back({id.Get(), name});
         }
         return true;
     }
 
-    bool Start(const std::wstring& inputId, AudioEventCallback eventCallback, void* eventContext, std::wstring& error) {
+    bool Start(
+        const std::wstring& inputId,
+        AudioEventCallback eventCallback,
+        void* eventContext,
+        std::wstring& statusOrError) {
         Stop();
         if (inputId.empty()) {
-            error = L"请选择麦克风";
+            statusOrError = L"请选择麦克风";
             return false;
         }
-        stopEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        stopEvent.Reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
         if (!stopEvent) {
-            error = L"无法创建音频停止事件";
+            statusOrError = L"无法创建音频停止事件";
             return false;
         }
 
         callback = eventCallback;
         context = eventContext;
+        ResetTelemetry();
         {
             std::lock_guard lock(mutex);
             startFinished = false;
             startSucceeded = false;
-            startError.clear();
+            startMessage.clear();
         }
         try {
             worker = std::thread([this, inputId] { Run(inputId); });
         } catch (...) {
-            CloseHandle(stopEvent);
-            stopEvent = nullptr;
-            error = L"无法创建音频线程";
+            stopEvent.Reset();
+            statusOrError = L"无法创建音频线程";
             return false;
         }
 
+        bool succeeded = false;
         {
             std::unique_lock lock(mutex);
             startCondition.wait(lock, [this] { return startFinished; });
-            error = startError;
+            succeeded = startSucceeded;
+            statusOrError = startMessage;
         }
-        if (!startSucceeded) {
+        if (!succeeded) {
             Stop();
             return false;
         }
@@ -315,16 +435,14 @@ struct AudioEngine::Impl {
 
     void Stop() noexcept {
         if (stopEvent) {
-            SetEvent(stopEvent);
+            SetEvent(stopEvent.Get());
         }
         if (worker.joinable()) {
             worker.join();
         }
-        if (stopEvent) {
-            CloseHandle(stopEvent);
-            stopEvent = nullptr;
-        }
-        running.store(false);
+        stopEvent.Reset();
+        running.store(false, std::memory_order_relaxed);
+        ResetTelemetry();
     }
 
     void Run(const std::wstring& inputId) {
@@ -335,9 +453,6 @@ struct AudioEngine::Impl {
         }
 
         StreamResources resources;
-        PcmFormat captureFormat{};
-        PcmFormat renderFormat{};
-        UINT32 renderBufferFrames = 0;
         HRESULT result = CoCreateInstance(
             __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
             __uuidof(IMMDeviceEnumerator), resources.enumerator.AddressOf());
@@ -350,80 +465,65 @@ struct AudioEngine::Impl {
             SignalStart(false, MakeError(L"所选麦克风不可用", result));
             return;
         }
-        result = resources.enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, resources.renderDevice.AddressOf());
+        result = resources.enumerator->GetDefaultAudioEndpoint(
+            eRender, eMultimedia, resources.renderDevice.AddressOf());
         if (FAILED(result)) {
             SignalStart(false, MakeError(L"没有可用的默认输出设备", result));
             return;
         }
-        result = resources.captureDevice->Activate(
-            __uuidof(IAudioClient3), CLSCTX_ALL, nullptr, resources.captureClient.AddressOf());
-        if (FAILED(result)) {
-            SignalStart(false, MakeError(L"无法打开麦克风", result));
+
+        const StreamInitResult captureInit = InitializeCaptureStream(
+            resources.captureDevice.Get(), resources.captureClient, resources.captureFormat);
+        if (captureInit.unsupportedFormat) {
+            SignalStart(false, L"遇到了不支持的麦克风音频格式");
             return;
         }
-        result = resources.renderDevice->Activate(
-            __uuidof(IAudioClient3), CLSCTX_ALL, nullptr, resources.renderClient.AddressOf());
-        if (FAILED(result)) {
-            SignalStart(false, MakeError(L"无法打开输出设备", result));
-            return;
-        }
-        result = resources.captureClient->GetMixFormat(&resources.captureFormat);
-        if (FAILED(result)) {
-            SignalStart(false, MakeError(L"无法读取麦克风格式", result));
-            return;
-        }
-        result = resources.renderClient->GetMixFormat(&resources.renderFormat);
-        if (FAILED(result)) {
-            SignalStart(false, MakeError(L"无法读取输出格式", result));
-            return;
-        }
-        if (!DescribePcmFormat(*resources.captureFormat, captureFormat) ||
-            !DescribePcmFormat(*resources.renderFormat, renderFormat)) {
-            SignalStart(false, L"遇到了不支持的音频格式");
+        if (FAILED(captureInit.hr)) {
+            SignalStart(false, MakeError(L"无法初始化麦克风共享流", captureInit.hr));
             return;
         }
 
-        UINT32 capturePeriod = 0;
-        UINT32 renderPeriod = 0;
-        result = InitializeAudioClient(
-            resources.captureDevice.Get(), resources.captureClient, resources.captureFormat, capturePeriod);
-        if (FAILED(result)) {
-            SignalStart(false, MakeError(L"无法初始化麦克风共享流", result));
+        const StreamInitResult renderInit = InitializeRenderStream(
+            resources.renderDevice.Get(), resources.renderClient, resources.renderFormat);
+        if (renderInit.unsupportedFormat) {
+            SignalStart(false, L"遇到了不支持的输出音频格式");
             return;
         }
-        result = InitializeAudioClient(
-            resources.renderDevice.Get(), resources.renderClient, resources.renderFormat, renderPeriod);
-        if (FAILED(result)) {
-            SignalStart(false, MakeError(L"无法初始化输出共享流", result));
+        if (FAILED(renderInit.hr)) {
+            SignalStart(false, MakeError(L"无法初始化输出共享流", renderInit.hr));
             return;
         }
 
-        resources.captureEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        resources.renderEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        resources.captureEvent.Reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        resources.renderEvent.Reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
         if (!resources.captureEvent || !resources.renderEvent) {
             SignalStart(false, L"无法创建音频事件");
             return;
         }
-        result = resources.captureClient->SetEventHandle(resources.captureEvent);
+        result = resources.captureClient->SetEventHandle(resources.captureEvent.Get());
         if (FAILED(result)) {
             SignalStart(false, MakeError(L"无法设置麦克风事件", result));
             return;
         }
-        result = resources.renderClient->SetEventHandle(resources.renderEvent);
+        result = resources.renderClient->SetEventHandle(resources.renderEvent.Get());
         if (FAILED(result)) {
             SignalStart(false, MakeError(L"无法设置输出事件", result));
             return;
         }
-        result = resources.captureClient->GetService(__uuidof(IAudioCaptureClient), resources.capture.AddressOf());
+        result = resources.captureClient->GetService(
+            __uuidof(IAudioCaptureClient), resources.capture.AddressOf());
         if (FAILED(result)) {
             SignalStart(false, MakeError(L"无法获取采集服务", result));
             return;
         }
-        result = resources.renderClient->GetService(__uuidof(IAudioRenderClient), resources.render.AddressOf());
+        result = resources.renderClient->GetService(
+            __uuidof(IAudioRenderClient), resources.render.AddressOf());
         if (FAILED(result)) {
             SignalStart(false, MakeError(L"无法获取播放服务", result));
             return;
         }
+
+        UINT32 renderBufferFrames = 0;
         result = resources.renderClient->GetBufferSize(&renderBufferFrames);
         if (FAILED(result) || renderBufferFrames == 0) {
             SignalStart(false, MakeError(L"无法读取输出缓冲", result));
@@ -442,21 +542,16 @@ struct AudioEngine::Impl {
             return;
         }
 
-        AudioRingBuffer ring(renderFormat.sampleRate / 4, renderFormat.channels);
         const size_t targetFrames = std::max({
-            static_cast<size_t>(renderFormat.sampleRate) * 5 / 1000,
-            static_cast<size_t>(capturePeriod),
-            static_cast<size_t>(renderPeriod)});
-        StreamConverter converter;
-        converter.Reset(
-            captureFormat.sampleRate, captureFormat.channels,
-            renderFormat.sampleRate, renderFormat.channels);
-        NoiseGate gate;
-        gate.Reset(renderFormat.sampleRate, renderFormat.channels);
-        std::vector<float> captureFloat;
-        std::vector<float> renderFloat(renderBufferFrames * renderFormat.channels);
-        bool primed = false;
-        float renderGain = volume.load(std::memory_order_relaxed);
+            static_cast<size_t>(renderInit.pcmFormat.sampleRate) * 5 / 1000,
+            static_cast<size_t>(captureInit.periodFrames),
+            static_cast<size_t>(renderInit.periodFrames)});
+        AudioPipeline pipeline;
+        pipeline.Configure(
+            captureInit.pcmFormat,
+            renderInit.pcmFormat,
+            targetFrames,
+            volume.load(std::memory_order_relaxed));
 
         auto pumpCapture = [&]() -> HRESULT {
             UINT32 packetFrames = 0;
@@ -470,19 +565,13 @@ struct AudioEngine::Impl {
                     break;
                 }
                 if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
-                    converter.Reset(
-                        captureFormat.sampleRate, captureFormat.channels,
-                        renderFormat.sampleRate, renderFormat.channels);
+                    pipeline.OnCaptureDiscontinuity();
                 }
-                captureFloat.resize(frames * captureFormat.channels);
-                if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                    std::fill(captureFloat.begin(), captureFloat.end(), 0);
-                } else {
-                    ConvertToFloat(data, frames, captureFormat, captureFloat.data());
+                const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                const float peak = pipeline.PushCapture(data, frames, silent);
+                if (peak > 0.0f) {
+                    RecordPeak(peak);
                 }
-                const double level = static_cast<double>(ring.Size()) / std::max<size_t>(1, targetFrames);
-                const double speed = std::clamp(1.0 + (level - 1.0) * 0.005, 0.98, 1.02);
-                converter.Process(captureFloat.data(), frames, speed, ring);
                 captureResult = resources.capture->ReleaseBuffer(frames);
                 if (FAILED(captureResult)) {
                     break;
@@ -503,30 +592,11 @@ struct AudioEngine::Impl {
             if (FAILED(renderResult)) {
                 return renderResult;
             }
-            size_t read = 0;
-            if (primed || ring.Size() >= targetFrames) {
-                primed = true;
-                read = ring.Read(renderFloat.data(), frames);
-                if (read == 0) {
-                    primed = false;
-                }
-            } else {
-                std::fill(renderFloat.begin(), renderFloat.begin() + frames * renderFormat.channels, 0);
-            }
-            gate.Process(renderFloat.data(), frames, noiseGate.load(std::memory_order_relaxed));
-            const float targetGain = volume.load(std::memory_order_relaxed);
-            const float gainStep = 1.0f / std::max(1.0f, renderFormat.sampleRate * 0.005f);
-            for (UINT32 frame = 0; frame < frames; ++frame) {
-                if (renderGain < targetGain) {
-                    renderGain = std::min(targetGain, renderGain + gainStep);
-                } else if (renderGain > targetGain) {
-                    renderGain = std::max(targetGain, renderGain - gainStep);
-                }
-                for (uint16_t channel = 0; channel < renderFormat.channels; ++channel) {
-                    renderFloat[frame * renderFormat.channels + channel] *= renderGain;
-                }
-            }
-            ConvertFromFloat(renderFloat.data(), frames, renderFormat, renderData);
+            const size_t read = pipeline.PullRender(
+                renderData,
+                frames,
+                volume.load(std::memory_order_relaxed),
+                noiseGate.load(std::memory_order_relaxed));
             return resources.render->ReleaseBuffer(frames, read == 0 ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
         };
 
@@ -543,19 +613,16 @@ struct AudioEngine::Impl {
         }
         resources.captureStarted = true;
 
+        AttachMicHealthWatcher(resources);
+
         DWORD taskIndex = 0;
         resources.mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
-        running.store(true);
-        SignalStart(true);
-        std::wstring runningMessage = L"正在监听 · 默认周期";
-        if (renderPeriod > 0) {
-            wchar_t text[64];
-            swprintf(text, 64, L"正在监听 · %.2f ms", 1000.0 * renderPeriod / renderFormat.sampleRate);
-            runningMessage = text;
-        }
-        Notify(AudioState::Running, runningMessage);
+        running.store(true, std::memory_order_relaxed);
+        const std::wstring runningMessage = FormatRunningStatus(
+            renderInit.periodFrames, renderInit.pcmFormat.sampleRate, captureInit.rawMode);
+        SignalStart(true, runningMessage);
 
-        HANDLE events[] = {stopEvent, resources.captureEvent, resources.renderEvent};
+        HANDLE events[] = {stopEvent.Get(), resources.captureEvent.Get(), resources.renderEvent.Get()};
         std::wstring runtimeError;
         for (;;) {
             const DWORD wait = WaitForMultipleObjects(3, events, FALSE, INFINITE);
@@ -576,10 +643,9 @@ struct AudioEngine::Impl {
             runtimeError = L"音频等待失败";
             break;
         }
-        running.store(false);
-        if (runtimeError.empty()) {
-            Notify(AudioState::Stopped, L"已停止");
-        } else {
+
+        running.store(false, std::memory_order_relaxed);
+        if (!runtimeError.empty()) {
             Notify(AudioState::Error, runtimeError);
         }
     }
@@ -596,8 +662,12 @@ bool AudioEngine::ListInputs(std::vector<InputDevice>& devices, std::wstring& er
     return impl_->ListInputs(devices, error);
 }
 
-bool AudioEngine::Start(const std::wstring& inputId, AudioEventCallback callback, void* context, std::wstring& error) {
-    return impl_->Start(inputId, callback, context, error);
+bool AudioEngine::Start(
+    const std::wstring& inputId,
+    AudioEventCallback callback,
+    void* context,
+    std::wstring& statusOrError) {
+    return impl_->Start(inputId, callback, context, statusOrError);
 }
 
 void AudioEngine::Stop() noexcept {
@@ -610,4 +680,15 @@ void AudioEngine::SetVolume(float normalized) noexcept {
 
 void AudioEngine::SetNoiseGateEnabled(bool enabled) noexcept {
     impl_->noiseGate.store(enabled, std::memory_order_relaxed);
+}
+
+float AudioEngine::TakeInputPeak() noexcept {
+    return impl_->inputPeak.exchange(0.0f, std::memory_order_relaxed);
+}
+
+MicHealth AudioEngine::GetMicHealth() const noexcept {
+    return MicHealth{
+        impl_->micVolumePercent.load(std::memory_order_relaxed),
+        impl_->micMuted.load(std::memory_order_relaxed),
+    };
 }
