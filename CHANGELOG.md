@@ -12,7 +12,7 @@
 - 持久化监听音量与轻量噪声门状态（向后兼容旧 `Jianting.ini`）
 - 抽取 `src/com_utils.h`（RAII 封装）与 `src/audio_pipeline.*`（可单测实时音频管线）
 - 扩展 `AudioPipeline` 与 `AppSettings` 自动化测试（含大喊削波后立即恢复的回归测试）
-- GitHub 头图、徽章、信号流 Mermaid 图、常见问题排查指南与 Issue/PR 模板
+- GitHub 头图、徽章、信号流 Mermaid 图与 Issue/PR 模板
 
 ### 改进
 

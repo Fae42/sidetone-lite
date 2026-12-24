@@ -72,18 +72,6 @@ Download the latest executable from [Releases](https://github.com/Fae42/sidetone
 - `Jianting.ini` is stored next to the executable and records the device ID, volume, and noise-gate state. If the directory is read-only, monitoring still works without persistence.
 - No recording, continuous AI denoising, virtual audio device, exclusive mode, or multi-output routing.
 
-## Troubleshooting
-
-### Monitoring suddenly gets quiet after shouting?
-
-Sidetone Lite has **no internal AGC** and its soft clipper is completely stateless, so peaks recover immediately. Starting in v1.1.0, capture prefers `AUDCLNT_STREAMOPTIONS_RAW` and avoids `AudioCategory_GameChat` to minimize driver/OS voice processing interference.
-
-If your mic still gets turned down:
-
-1. **Check the footer mic percentage:** If `系统麦 XX%` drops on its own, a game or voice app (Discord, Steam, etc.) is lowering the Windows microphone level via its own AGC.
-2. **Disable Windows communications ducking:** `Control Panel → Sound → Communications` → select **Do nothing**.
-3. **Disable audio enhancements:** Turn off OS "Audio Enhancements" for your microphone and check AGC / anti-clipping features in vendor utilities (Realtek Console, G HUB, SteelSeries Sonar, etc.).
-
 ## Small, fast, and measurably lightweight
 
 | Measured metric | Result | Notes |
