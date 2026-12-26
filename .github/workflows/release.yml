@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
+
+      - name: Build application
+        shell: msys2 {0}
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./build.ps1
+
+      - name: Run tests
+        shell: msys2 {0}
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./test.ps1
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          Copy-Item -Path dist/Jianting.exe -Destination dist/SidetoneLite.exe -Force
+          $hash = (Get-FileHash -Path dist/SidetoneLite.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText(
+            (Join-Path $PWD 'dist/SidetoneLite.exe.sha256'),
+            "$hash  SidetoneLite.exe`n"
+          )
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if (Test-Path docs/release-notes.md) {
+            gh release create $env:TAG_NAME dist/SidetoneLite.exe dist/SidetoneLite.exe.sha256 --title "Sidetone Lite $env:TAG_NAME" --notes-file docs/release-notes.md
+          } else {
+            gh release create $env:TAG_NAME dist/SidetoneLite.exe dist/SidetoneLite.exe.sha256 --title "Sidetone Lite $env:TAG_NAME" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }

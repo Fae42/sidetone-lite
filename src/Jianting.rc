@@ -13,19 +13,19 @@ FILESUBTYPE VFT2_UNKNOWN
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
-        BLOCK "080404b0"
+        BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "Jianting"
-            VALUE "FileDescription", "轻量麦克风监听"
+            VALUE "CompanyName", "Fae42"
+            VALUE "FileDescription", "Sidetone Lite"
             VALUE "FileVersion", "1.1.0"
-            VALUE "InternalName", "Jianting"
-            VALUE "OriginalFilename", "Jianting.exe"
-            VALUE "ProductName", "监听"
+            VALUE "InternalName", "SidetoneLite"
+            VALUE "OriginalFilename", "SidetoneLite.exe"
+            VALUE "ProductName", "Sidetone Lite"
             VALUE "ProductVersion", "1.1.0"
         END
     END
     BLOCK "VarFileInfo"
     BEGIN
-        VALUE "Translation", 0x0804, 1200
+        VALUE "Translation", 0x0409, 1200
     END
 END
