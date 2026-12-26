@@ -249,42 +249,152 @@ void StreamConverter::Process(const float* input, size_t inputFrames, double spe
 }
 
 void NoiseGate::Reset(uint32_t sampleRate, uint16_t channels) {
+    constexpr double kTwoPi = 6.28318530717958647692;
+    const double fs = static_cast<double>(std::max<uint32_t>(1, sampleRate));
+
     channels_ = channels;
-    threshold_ = std::pow(10.0f, -45.0f / 20.0f);
-    attackStep_ = 1.0f / std::max(1.0f, sampleRate * 0.005f);
-    releaseStep_ = 1.0f / std::max(1.0f, sampleRate * 0.150f);
-    holdFrames_ = sampleRate * 80 / 1000;
+    invChannels_ = channels > 0 ? (1.0f / static_cast<float>(channels)) : 0.0f;
+
+    // Sidechain 1-pole 100 Hz HPF: strips DC offset, 50/60 Hz hum, and fan rumble.
+    scHpAlpha_ = static_cast<float>(std::exp(-kTwoPi * 100.0 / fs));
+    scPrevX_ = 0.0f;
+    scPrevY_ = 0.0f;
+
+    // RMS envelope follower: 3 ms attack, 25 ms release on squared sidechain.
+    envAttackCoeff_ = static_cast<float>(1.0 - std::exp(-1.0 / std::max(1.0, fs * 0.003)));
+    envReleaseCoeff_ = static_cast<float>(1.0 - std::exp(-1.0 / std::max(1.0, fs * 0.025)));
+    envSq_ = 0.0f;
+
+    // Schmitt trigger hysteresis: default -50 dBFS open / -56 dBFS close, 140 ms hold.
+    SetThresholdDb(-50.0f);
+    holdFrames_ = static_cast<size_t>(std::max<uint32_t>(1, sampleRate)) * 140 / 1000;
     holdRemaining_ = 0;
-    gain_ = 1;
+    gateOpen_ = false;
+
+    // Smooth VCA-style gain ramp: 4 ms attack (99% in 4 ms), 180 ms release (-60 dB in 180 ms).
+    gainAttackCoeff_ = static_cast<float>(1.0 - std::exp(-4.60517019 / std::max(1.0, fs * 0.004)));
+    gainReleaseCoeff_ = static_cast<float>(1.0 - std::exp(-6.90775528 / std::max(1.0, fs * 0.180)));
+    gain_ = 1.0f;
+
+    // Output 20 Hz 1-pole DC blocker (prevents open/close DC thump on RAW mics).
+    dcR_ = static_cast<float>(std::exp(-kTwoPi * 20.0 / fs));
+    std::memset(dcPrevX_, 0, sizeof(dcPrevX_));
+    std::memset(dcPrevY_, 0, sizeof(dcPrevY_));
+    wasEnabled_ = false;
+}
+
+void NoiseGate::SetThresholdDb(float openDb) noexcept {
+    // 10^(dB / 20) == exp(dB * ln(10) / 20); reuses exp() without pulling in pow().
+    constexpr double kDbToLn = 0.1151292546497022842;
+    const double clamped = static_cast<double>(std::clamp(openDb, -60.0f, -24.0f));
+    openThreshold_ = static_cast<float>(std::exp(clamped * kDbToLn));
+    closeThreshold_ = static_cast<float>(std::exp((clamped - 6.0) * kDbToLn));
 }
 
 void NoiseGate::Process(float* samples, size_t frames, bool enabled) {
-    if (!enabled && gain_ == 1.0f) {
+    if (samples == nullptr || frames == 0 || channels_ == 0) {
         return;
     }
-    for (size_t frame = 0; frame < frames; ++frame) {
-        float target = 1.0f;
-        if (enabled) {
-            float peak = 0;
-            for (uint16_t channel = 0; channel < channels_; ++channel) {
-                peak = std::max(peak, std::abs(samples[frame * channels_ + channel]));
+
+    if (!enabled) {
+        if (wasEnabled_) {
+            scPrevX_ = 0.0f;
+            scPrevY_ = 0.0f;
+            envSq_ = 0.0f;
+            holdRemaining_ = 0;
+            gateOpen_ = false;
+            std::memset(dcPrevX_, 0, sizeof(dcPrevX_));
+            std::memset(dcPrevY_, 0, sizeof(dcPrevY_));
+            wasEnabled_ = false;
+        }
+        if (gain_ == 1.0f) {
+            return;
+        }
+        for (size_t frame = 0; frame < frames; ++frame) {
+            gain_ += gainAttackCoeff_ * (1.0f - gain_);
+            if (gain_ > 1.0f - 1e-4f) {
+                gain_ = 1.0f;
             }
-            if (peak >= threshold_) {
+            const size_t base = frame * channels_;
+            for (uint16_t ch = 0; ch < channels_; ++ch) {
+                samples[base + ch] *= gain_;
+            }
+            if (gain_ == 1.0f) {
+                return;
+            }
+        }
+        return;
+    }
+
+    wasEnabled_ = true;
+    const uint16_t dcChannels = static_cast<uint16_t>(std::min<size_t>(channels_, kMaxDcChannels));
+
+    for (size_t frame = 0; frame < frames; ++frame) {
+        const size_t base = frame * channels_;
+
+        // 1. Mono average sidechain sum.
+        float mono = 0.0f;
+        for (uint16_t ch = 0; ch < channels_; ++ch) {
+            mono += samples[base + ch];
+        }
+        mono *= invChannels_;
+
+        // 2. 100 Hz 1-pole sidechain HPF.
+        float hp = scHpAlpha_ * (scPrevY_ + mono - scPrevX_);
+        scPrevX_ = mono;
+        if (std::abs(hp) < 1e-15f) {
+            hp = 0.0f;
+        }
+        scPrevY_ = hp;
+
+        // 3. Fast-attack / smooth-release RMS envelope follower.
+        const float hpSq = hp * hp;
+        const float envCoeff = (hpSq > envSq_) ? envAttackCoeff_ : envReleaseCoeff_;
+        envSq_ += envCoeff * (hpSq - envSq_);
+        if (envSq_ < 1e-12f) {
+            envSq_ = 0.0f;
+        }
+        const float rms = std::sqrt(envSq_);
+
+        // 4. Dual-threshold Schmitt trigger hysteresis + 140 ms hold timer.
+        if (!gateOpen_) {
+            if (rms >= openThreshold_) {
+                gateOpen_ = true;
+                holdRemaining_ = holdFrames_;
+            }
+        } else {
+            if (rms >= closeThreshold_) {
                 holdRemaining_ = holdFrames_;
             } else if (holdRemaining_ > 0) {
                 --holdRemaining_;
             } else {
-                target = 0;
+                gateOpen_ = false;
             }
         }
-        const float step = target > gain_ ? attackStep_ : releaseStep_;
-        if (target > gain_) {
-            gain_ = std::min(target, gain_ + step);
-        } else if (target < gain_) {
-            gain_ = std::max(target, gain_ - step);
+
+        // 5. Smooth gain ramp with exact 0.0f and 1.0f endpoints.
+        const float target = gateOpen_ ? 1.0f : 0.0f;
+        const float gainCoeff = (target > gain_) ? gainAttackCoeff_ : gainReleaseCoeff_;
+        gain_ += gainCoeff * (target - gain_);
+        if (target == 0.0f && gain_ < 1e-4f) {
+            gain_ = 0.0f;
+        } else if (target == 1.0f && gain_ > 1.0f - 1e-4f) {
+            gain_ = 1.0f;
         }
-        for (uint16_t channel = 0; channel < channels_; ++channel) {
-            samples[frame * channels_ + channel] *= gain_;
+
+        // 6. Per-channel 20 Hz DC blocker + gate attenuation.
+        for (uint16_t ch = 0; ch < dcChannels; ++ch) {
+            const float x = samples[base + ch];
+            float y = x - dcPrevX_[ch] + dcR_ * dcPrevY_[ch];
+            dcPrevX_[ch] = x;
+            if (std::abs(y) < 1e-15f) {
+                y = 0.0f;
+            }
+            dcPrevY_[ch] = y;
+            samples[base + ch] = y * gain_;
+        }
+        for (uint16_t ch = dcChannels; ch < channels_; ++ch) {
+            samples[base + ch] *= gain_;
         }
     }
 }

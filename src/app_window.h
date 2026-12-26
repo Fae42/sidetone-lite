@@ -31,20 +31,15 @@ private:
     };
 
     struct LayoutMetrics {
-        RECT statusArea{};
-        RECT inputCard{};
+        RECT displayBay{};
+        RECT meterRect{};
         RECT deviceCombo{};
-        RECT meterTrack{};
-        RECT meterLabels{};
-        RECT controlCard{};
-        RECT volumeValue{};
         RECT sliderHit{};
         RECT sliderTrack{};
         RECT unityLabel{};
-        RECT gateRow{};
+        RECT gateKeycap{};
         RECT gateSwitch{};
         RECT actionButton{};
-        RECT footer{};
     };
 
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -56,6 +51,7 @@ private:
     void ApplyWindowChrome(HWND target);
     void OnCreate();
     void OnTimer();
+    void OnAnimTimer();
     void OnDestroy();
     void OnMouseMove(int x, int y);
     void OnMouseLeave();
@@ -70,14 +66,15 @@ private:
     void ToggleListening();
     void StopListening();
     void ToggleNoiseGate();
+    void SetGateThresholdDb(int openDb, bool persist);
     void SetVolumePercent(int volume, bool persist);
     void UpdateVolumeFromPoint(int x, bool snapUnity, bool persist);
     void PersistSettings();
     void SetStatus(const std::wstring& text, int kind);
     void StartMeterTimer();
     void StopMeterTimer();
+    void StopAnimTimer();
     void InvalidateAll();
-    void InvalidateMeter();
 
     void OpenDevicePopup();
     void CloseDevicePopup(bool focusMain = false);
@@ -101,8 +98,8 @@ private:
     HFONT fontBodyBold_ = nullptr;
     HFONT fontSmall_ = nullptr;
     HFONT fontTiny_ = nullptr;
-    HFONT fontValue_ = nullptr;
-    HFONT fontBadge_ = nullptr;
+    HFONT fontReadout_ = nullptr;
+    HFONT fontMono_ = nullptr;
 
     AudioEngine engine_;
     DeviceNotifier* notifier_ = nullptr;
@@ -110,14 +107,19 @@ private:
     int selectedDeviceIndex_ = -1;
     std::wstring activeInputId_;
     std::wstring rememberedInputId_;
-    std::wstring statusText_ = L"正在准备";
+    std::wstring statusText_ = L"就绪";
 
     UINT dpi_ = 96;
     int volumePercent_ = 50;
+    int gateThresholdDb_ = -50;
     float meterLevel_ = 0.0f;
-    float meterPeak_ = 0.0f;
     float peakHoldLevel_ = 0.0f;
     int peakHoldTicks_ = 0;
+
+    float gateAnim_ = 0.0f;
+    float gateAnimFrom_ = 0.0f;
+    ULONGLONG gateAnimStartMs_ = 0;
+    bool gateAnimating_ = false;
 
     bool running_ = false;
     bool starting_ = false;
@@ -125,6 +127,7 @@ private:
     bool meterTimerActive_ = false;
     bool trackingMouse_ = false;
     bool draggingSlider_ = false;
+    bool keyboardFocus_ = false;
     int statusKind_ = 0;
 
     ControlId hoverControl_ = ControlId::None;
@@ -133,6 +136,6 @@ private:
 
     int popupHoverIndex_ = -1;
     int popupScrollOffset_ = 0;
-    int popupItemHeight_ = 32;
+    int popupItemHeight_ = 34;
     bool popupTrackingMouse_ = false;
 };

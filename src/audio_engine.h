@@ -38,6 +38,7 @@ public:
     void Stop() noexcept;
     void SetVolume(float normalized) noexcept;
     void SetNoiseGateEnabled(bool enabled) noexcept;
+    void SetNoiseGateThresholdDb(int openDb) noexcept;
     float TakeInputPeak() noexcept;
     MicHealth GetMicHealth() const noexcept;
     StreamInfo GetStreamInfo() const noexcept;

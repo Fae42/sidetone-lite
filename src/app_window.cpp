@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cwchar>
 #include <memory>
 
 namespace {
@@ -20,17 +21,22 @@ constexpr wchar_t kPopupClassName[] = L"JiantingDevicePopup";
 constexpr UINT kAudioMessage = WM_APP + 1;
 constexpr UINT kDeviceMessage = WM_APP + 2;
 constexpr UINT_PTR kMeterTimerId = 1;
+constexpr UINT_PTR kAnimTimerId = 2;
 constexpr UINT kMeterIntervalMs = 33;
+constexpr UINT kAnimIntervalMs = 16; // ~60 fps
+constexpr ULONGLONG kGateAnimDurationMs = 150;
 
 constexpr DWORD kDeviceState = 1;
 constexpr DWORD kDeviceAdded = 2;
 constexpr DWORD kDeviceRemoved = 3;
 constexpr DWORD kDefaultChanged = 4;
 
-constexpr int kClientWidth = 384;
-constexpr int kClientHeight = 412;
+constexpr int kClientWidth = 392;
+constexpr int kClientHeight = 286;
 constexpr int kMaxPopupRows = 6;
+constexpr int kMeterSegments = 14;
 constexpr int kPeakHoldFrames = 14; // ~460 ms at 33 ms timer
+constexpr int kRulerTicks = 16;     // 17 vertical marks: 0 .. 8 .. 16
 
 // DWM attributes (Windows 10/11; silently ignored if unsupported)
 constexpr DWORD kDwmDarkModeOld = 19;
@@ -56,14 +62,6 @@ bool PtInRectXY(const RECT& r, int x, int y) noexcept {
     return PtInRect(&r, pt) != FALSE;
 }
 
-int MeasureTextWidth(HDC dc, HFONT font, const wchar_t* text) {
-    HGDIOBJ old = SelectObject(dc, font);
-    RECT rc{0, 0, 0, 0};
-    DrawTextW(dc, text, -1, &rc, DT_SINGLELINE | DT_CALCRECT);
-    SelectObject(dc, old);
-    return rc.right - rc.left;
-}
-
 void DrawTextBox(
     HDC dc,
     HFONT font,
@@ -79,43 +77,11 @@ void DrawTextBox(
     SelectObject(dc, old);
 }
 
-Gdiplus::Color LevelColorForFraction(float fraction) {
-    if (fraction >= 0.89f) {
-        return ui::colors::Error();
+Gdiplus::Color SegmentColor(int index) {
+    if (index >= kMeterSegments - 2) {
+        return ui::colors::Accent(); // Clip segments (13-14): signal orange
     }
-    if (fraction >= 0.72f) {
-        return ui::colors::Warning();
-    }
-    return ui::colors::Accent();
-}
-
-void FillMeterGradient(Gdiplus::Graphics& g, const Gdiplus::RectF& fullTrack, float fillWidth, float radius) {
-    if (fillWidth <= 0.5f || fullTrack.Height <= 0.0f) {
-        return;
-    }
-    Gdiplus::GraphicsPath clipPath;
-    const float clampedW = std::min(fullTrack.Width, std::max(fullTrack.Height, fillWidth));
-    ui::AddRoundedRectPath(clipPath, Gdiplus::RectF(fullTrack.X, fullTrack.Y, clampedW, fullTrack.Height), radius);
-
-    Gdiplus::GraphicsState state = g.Save();
-    g.SetClip(&clipPath, Gdiplus::CombineModeIntersect);
-
-    Gdiplus::LinearGradientBrush brush(
-        Gdiplus::PointF(fullTrack.X, fullTrack.Y),
-        Gdiplus::PointF(fullTrack.X + fullTrack.Width, fullTrack.Y),
-        ui::colors::AccentDeep(),
-        ui::colors::Error());
-    const Gdiplus::Color stopColors[4] = {
-        ui::colors::AccentDeep(),
-        ui::colors::Accent(),
-        ui::colors::Warning(),
-        ui::colors::Error(),
-    };
-    const Gdiplus::REAL stopPos[4] = {0.0f, 0.56f, 0.80f, 1.0f};
-    brush.SetInterpolationColors(stopColors, stopPos, 4);
-    brush.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
-    g.FillRectangle(&brush, fullTrack);
-    g.Restore(state);
+    return ui::colors::LedOn(); // Normal segments (1-12): stark off-white
 }
 
 HFONT CreateUiFont(int pixelHeight, int weight, const wchar_t* face) {
@@ -196,21 +162,27 @@ AppWindow::~AppWindow() {
     DeleteObject(fontBodyBold_);
     DeleteObject(fontSmall_);
     DeleteObject(fontTiny_);
-    DeleteObject(fontValue_);
-    DeleteObject(fontBadge_);
+    DeleteObject(fontReadout_);
+    DeleteObject(fontMono_);
 }
 
 bool AppWindow::Create(HINSTANCE instance) {
     instance_ = instance;
 
-    WNDCLASSW mainClass{};
+    WNDCLASSEXW mainClass{};
+    mainClass.cbSize = sizeof(mainClass);
     mainClass.hInstance = instance_;
     mainClass.lpszClassName = kClassName;
     mainClass.lpfnWndProc = WindowProc;
     mainClass.style = CS_DBLCLKS;
     mainClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    mainClass.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_APPICON));
-    if (!RegisterClassW(&mainClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    mainClass.hIcon = static_cast<HICON>(LoadImageW(
+        instance_, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    mainClass.hIconSm = static_cast<HICON>(LoadImageW(
+        instance_, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    if (!RegisterClassExW(&mainClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         return false;
     }
 
@@ -309,7 +281,7 @@ void AppWindow::ApplyWindowChrome(HWND target) {
     } else {
         DWORD corner = kDwmCornerRoundSmall;
         DwmSetWindowAttribute(target, kDwmCornerPreference, &corner, sizeof(corner));
-        COLORREF border = RGB(48, 60, 54);
+        COLORREF border = RGB(58, 58, 66);
         DwmSetWindowAttribute(target, kDwmBorderColor, &border, sizeof(border));
     }
 }
@@ -331,6 +303,8 @@ LRESULT AppWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
         if (wParam == kMeterTimerId) {
             OnTimer();
+        } else if (wParam == kAnimTimerId) {
+            OnAnimTimer();
         }
         return 0;
     case WM_MOUSEMOVE:
@@ -400,7 +374,7 @@ LRESULT AppWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             running_ = true;
             starting_ = false;
             StartMeterTimer();
-            SetStatus(L"正在监听", 1);
+            SetStatus(L"监听中", 1);
         } else {
             StopMeterTimer();
             running_ = false;
@@ -584,8 +558,11 @@ void AppWindow::OnCreate() {
     rememberedInputId_ = loaded.inputId;
     volumePercent_ = loaded.volumePercent;
     gateEnabled_ = loaded.noiseGate;
+    gateThresholdDb_ = loaded.gateThresholdDb;
+    gateAnim_ = gateEnabled_ ? 1.0f : 0.0f;
     engine_.SetVolume(static_cast<float>(volumePercent_) / 100.0f);
     engine_.SetNoiseGateEnabled(gateEnabled_);
+    engine_.SetNoiseGateThresholdDb(gateThresholdDb_);
 
     ComPtr<IMMDeviceEnumerator> enumerator;
     HRESULT result = CoCreateInstance(
@@ -602,7 +579,7 @@ void AppWindow::OnCreate() {
 
     RefreshDevices();
     if (!notifier_) {
-        SetStatus(L"无法监视设备变化", 2);
+        SetStatus(L"设备监视异常", 2);
     }
 }
 
@@ -623,22 +600,13 @@ void AppWindow::OnTimer() {
         }
     }
 
-    if (peak >= meterPeak_) {
-        meterPeak_ = peak;
-    } else {
-        meterPeak_ *= 0.85f;
-        if (meterPeak_ < 0.004f) {
-            meterPeak_ = 0.0f;
-        }
-    }
-
     if (targetLevel >= peakHoldLevel_) {
         peakHoldLevel_ = targetLevel;
         peakHoldTicks_ = kPeakHoldFrames;
     } else if (peakHoldTicks_ > 0) {
         --peakHoldTicks_;
     } else {
-        peakHoldLevel_ -= 0.025f;
+        peakHoldLevel_ -= 0.03f;
         if (peakHoldLevel_ < meterLevel_) {
             peakHoldLevel_ = meterLevel_;
         }
@@ -653,6 +621,7 @@ void AppWindow::OnTimer() {
 void AppWindow::OnDestroy() {
     CloseDevicePopup(false);
     StopMeterTimer();
+    StopAnimTimer();
     PersistSettings();
     if (notifier_) {
         ComPtr<IMMDeviceEnumerator> enumerator;
@@ -708,6 +677,7 @@ void AppWindow::OnLButtonDown(int x, int y) {
 
     pressControl_ = hit;
     focusControl_ = hit;
+    keyboardFocus_ = false;
 
     if (hit == ControlId::VolumeSlider) {
         draggingSlider_ = true;
@@ -763,7 +733,14 @@ void AppWindow::OnLButtonDblClk(int x, int y) {
 
 void AppWindow::OnMouseWheel(int delta, int x, int y) {
     const LayoutMetrics layout = ComputeLayout();
-    if (PtInRectXY(layout.controlCard, x, y) || focusControl_ == ControlId::VolumeSlider) {
+    if (PtInRectXY(layout.gateKeycap, x, y)) {
+        const int dir = delta > 0 ? 1 : -1;
+        SetGateThresholdDb(gateThresholdDb_ + dir * 2, true);
+        return;
+    }
+    const bool inFaderZone = (y >= layout.deviceCombo.bottom && y <= layout.gateKeycap.top &&
+        x >= layout.displayBay.left && x <= layout.displayBay.right);
+    if (inFaderZone || PtInRectXY(layout.displayBay, x, y) || focusControl_ == ControlId::VolumeSlider) {
         const int step = (volumePercent_ < 100 || (volumePercent_ == 100 && delta < 0)) ? 5 : 25;
         const int dir = delta > 0 ? 1 : -1;
         SetVolumePercent(volumePercent_ + dir * step, true);
@@ -773,6 +750,7 @@ void AppWindow::OnMouseWheel(int delta, int x, int y) {
 void AppWindow::OnKeyDown(WPARAM key) {
     if (key == VK_TAB) {
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        keyboardFocus_ = true;
         CycleFocus(shift);
         return;
     }
@@ -815,6 +793,12 @@ void AppWindow::OnKeyDown(WPARAM key) {
         } else if (key == VK_END) {
             SetVolumePercent(800, true);
         }
+    } else if (focusControl_ == ControlId::NoiseGate) {
+        if (key == VK_LEFT) {
+            SetGateThresholdDb(gateThresholdDb_ - 2, true);
+        } else if (key == VK_RIGHT) {
+            SetGateThresholdDb(gateThresholdDb_ + 2, true);
+        }
     } else if (focusControl_ == ControlId::DeviceCombo && !running_ && !devices_.empty() && notifier_) {
         if (key == VK_DOWN || key == VK_UP) {
             OpenDevicePopup();
@@ -826,13 +810,13 @@ void AppWindow::OnDeviceChange(DWORD kind, const wchar_t* id) {
     if (kind == kDefaultChanged) {
         if (running_) {
             StopListening();
-            SetStatus(L"默认输出已变化", 2);
+            SetStatus(L"输出已变化", 2);
         }
         return;
     }
     if ((kind == kDeviceRemoved || kind == kDeviceState) && running_ && activeInputId_ == id) {
         StopListening();
-        SetStatus(L"麦克风已断开", 2);
+        SetStatus(L"麦克风断开", 2);
         return;
     }
     if (!running_) {
@@ -858,7 +842,7 @@ void AppWindow::RefreshDevices() {
     if (!engine_.ListInputs(devices_, error)) {
         devices_.clear();
         selectedDeviceIndex_ = -1;
-        SetStatus(error, 2);
+        SetStatus(L"设备读取失败", 2);
         return;
     }
 
@@ -871,9 +855,9 @@ void AppWindow::RefreshDevices() {
                 break;
             }
         }
-        SetStatus(notifier_ ? L"就绪" : L"无法监视设备变化", notifier_ ? 0 : 2);
+        SetStatus(notifier_ ? L"就绪" : L"设备监视异常", notifier_ ? 0 : 2);
     } else {
-        SetStatus(L"没有可用麦克风", 2);
+        SetStatus(L"无可用麦", 2);
     }
     InvalidateAll();
 }
@@ -884,7 +868,7 @@ void AppWindow::ToggleListening() {
         return;
     }
     if (!notifier_) {
-        SetStatus(L"无法监视设备变化", 2);
+        SetStatus(L"设备监视异常", 2);
         return;
     }
     if (selectedDeviceIndex_ < 0 || static_cast<size_t>(selectedDeviceIndex_) >= devices_.size()) {
@@ -894,12 +878,13 @@ void AppWindow::ToggleListening() {
 
     CloseDevicePopup(false);
     starting_ = true;
-    SetStatus(L"正在启动…", 0);
+    SetStatus(L"启动中", 0);
     UpdateWindow(window_);
 
     std::wstring statusOrError;
     engine_.SetVolume(static_cast<float>(volumePercent_) / 100.0f);
     engine_.SetNoiseGateEnabled(gateEnabled_);
+    engine_.SetNoiseGateThresholdDb(gateThresholdDb_);
     activeInputId_ = devices_[selectedDeviceIndex_].id;
     if (engine_.Start(activeInputId_, AudioEvent, this, statusOrError)) {
         rememberedInputId_ = activeInputId_;
@@ -907,13 +892,13 @@ void AppWindow::ToggleListening() {
         running_ = true;
         starting_ = false;
         StartMeterTimer();
-        SetStatus(L"正在监听", 1);
+        SetStatus(L"监听中", 1);
     } else {
         activeInputId_.clear();
         running_ = false;
         starting_ = false;
         StopMeterTimer();
-        SetStatus(statusOrError, 2);
+        SetStatus(L"启动失败", 2);
     }
 }
 
@@ -924,14 +909,59 @@ void AppWindow::StopListening() {
     starting_ = false;
     activeInputId_.clear();
     RefreshDevices();
-    SetStatus(L"已停止", 0);
+    SetStatus(L"就绪", 0);
 }
 
 void AppWindow::ToggleNoiseGate() {
     gateEnabled_ = !gateEnabled_;
     engine_.SetNoiseGateEnabled(gateEnabled_);
     PersistSettings();
-    InvalidateAll();
+
+    gateAnimFrom_ = gateAnim_;
+    gateAnimStartMs_ = GetTickCount64();
+    if (!gateAnimating_) {
+        gateAnimating_ = (SetTimer(window_, kAnimTimerId, kAnimIntervalMs, nullptr) != 0);
+    }
+    if (!gateAnimating_) {
+        gateAnim_ = gateEnabled_ ? 1.0f : 0.0f;
+    }
+    const LayoutMetrics l = ComputeLayout();
+    InvalidateRect(window_, &l.gateKeycap, FALSE);
+}
+
+void AppWindow::OnAnimTimer() {
+    const float target = gateEnabled_ ? 1.0f : 0.0f;
+    const ULONGLONG elapsed = GetTickCount64() - gateAnimStartMs_;
+    const float rawT = std::min(1.0f, static_cast<float>(elapsed) / static_cast<float>(kGateAnimDurationMs));
+    const float eased = ui::EaseOutCubic(rawT);
+    gateAnim_ = gateAnimFrom_ + (target - gateAnimFrom_) * eased;
+
+    if (rawT >= 1.0f) {
+        gateAnim_ = target;
+        StopAnimTimer();
+    }
+    const LayoutMetrics l = ComputeLayout();
+    InvalidateRect(window_, &l.gateKeycap, FALSE);
+}
+
+void AppWindow::StopAnimTimer() {
+    if (gateAnimating_) {
+        KillTimer(window_, kAnimTimerId);
+        gateAnimating_ = false;
+    }
+}
+
+void AppWindow::SetGateThresholdDb(int openDb, bool persist) {
+    const int clamped = std::clamp(openDb, -60, -24);
+    if (clamped != gateThresholdDb_) {
+        gateThresholdDb_ = clamped;
+        engine_.SetNoiseGateThresholdDb(gateThresholdDb_);
+        const LayoutMetrics l = ComputeLayout();
+        InvalidateRect(window_, &l.gateKeycap, FALSE);
+    }
+    if (persist) {
+        PersistSettings();
+    }
 }
 
 void AppWindow::SetVolumePercent(int volume, bool persist) {
@@ -954,7 +984,7 @@ void AppWindow::UpdateVolumeFromPoint(int x, bool snapUnity, bool persist) {
 }
 
 void AppWindow::PersistSettings() {
-    settings::SaveSettings(settings::AppSettings{rememberedInputId_, volumePercent_, gateEnabled_});
+    settings::SaveSettings(settings::AppSettings{rememberedInputId_, volumePercent_, gateEnabled_, gateThresholdDb_});
 }
 
 void AppWindow::SetStatus(const std::wstring& text, int kind) {
@@ -975,7 +1005,6 @@ void AppWindow::StopMeterTimer() {
         meterTimerActive_ = false;
     }
     meterLevel_ = 0.0f;
-    meterPeak_ = 0.0f;
     peakHoldLevel_ = 0.0f;
     peakHoldTicks_ = 0;
 }
@@ -983,14 +1012,6 @@ void AppWindow::StopMeterTimer() {
 void AppWindow::InvalidateAll() {
     if (window_) {
         InvalidateRect(window_, nullptr, FALSE);
-    }
-}
-
-void AppWindow::InvalidateMeter() {
-    if (window_) {
-        const LayoutMetrics layout = ComputeLayout();
-        RECT area{layout.inputCard.left, layout.meterTrack.top - Scale(4), layout.inputCard.right, layout.meterLabels.bottom};
-        InvalidateRect(window_, &area, FALSE);
     }
 }
 
@@ -1085,30 +1106,24 @@ void AppWindow::SelectDeviceIndex(int index) {
 
 AppWindow::LayoutMetrics AppWindow::ComputeLayout() const {
     LayoutMetrics l{};
-    const int padX = Scale(20);
-    const int contentW = Scale(kClientWidth) - padX * 2;
-    const int cardPadX = Scale(16);
-    const int innerX = padX + cardPadX;
-    const int innerW = contentW - cardPadX * 2;
+    const int padX = Scale(18);
+    const int contentW = Scale(kClientWidth) - padX * 2; // 356
 
-    l.statusArea = RECT{padX, Scale(14), padX + contentW, Scale(42)};
-    l.inputCard = RECT{padX, Scale(56), padX + contentW, Scale(170)};
-    l.deviceCombo = RECT{innerX, Scale(93), innerX + innerW, Scale(129)};
-    l.meterTrack = RECT{innerX, Scale(141), innerX + innerW, Scale(149)};
-    l.meterLabels = RECT{innerX, Scale(151), innerX + innerW, Scale(165)};
+    l.displayBay = RECT{padX, Scale(12), padX + contentW, Scale(104)};
+    l.meterRect = RECT{l.displayBay.right - Scale(16) - Scale(151), Scale(73), l.displayBay.right - Scale(16), Scale(86)};
 
-    l.controlCard = RECT{padX, Scale(182), padX + contentW, Scale(320)};
-    l.volumeValue = RECT{innerX + innerW - Scale(96), Scale(192), innerX + innerW, Scale(218)};
-    l.sliderTrack = RECT{innerX + Scale(8), Scale(230), innerX + innerW - Scale(8), Scale(236)};
-    l.sliderHit = RECT{innerX, Scale(220), innerX + innerW, Scale(246)};
+    l.deviceCombo = RECT{padX, Scale(116), padX + contentW, Scale(154)};
+
+    l.sliderTrack = RECT{padX + Scale(9), Scale(185), padX + contentW - Scale(9), Scale(189)};
+    l.sliderHit = RECT{padX, Scale(168), padX + contentW, Scale(204)};
     const int unityCenter = (l.sliderTrack.left + l.sliderTrack.right) / 2;
-    l.unityLabel = RECT{unityCenter - Scale(24), Scale(244), unityCenter + Scale(24), Scale(260)};
+    l.unityLabel = RECT{unityCenter - Scale(24), Scale(202), unityCenter + Scale(24), Scale(218)};
 
-    l.gateRow = RECT{padX + Scale(8), Scale(272), padX + contentW - Scale(8), Scale(314)};
-    l.gateSwitch = RECT{innerX + innerW - Scale(40), Scale(282), innerX + innerW, Scale(304)};
-
-    l.actionButton = RECT{padX, Scale(334), padX + contentW, Scale(378)};
-    l.footer = RECT{padX, Scale(388), padX + contentW, Scale(404)};
+    const int gap = Scale(12);
+    const int gateW = Scale(158);
+    l.gateKeycap = RECT{padX, Scale(228), padX + gateW, Scale(270)};
+    l.gateSwitch = RECT{l.gateKeycap.right - Scale(13) - Scale(42), Scale(239), l.gateKeycap.right - Scale(13), Scale(259)};
+    l.actionButton = RECT{l.gateKeycap.right + gap, Scale(228), padX + contentW, Scale(270)};
     return l;
 }
 
@@ -1122,7 +1137,7 @@ AppWindow::ControlId AppWindow::HitTest(int x, int y, const LayoutMetrics& l) co
     if (PtInRectXY(l.unityLabel, x, y)) {
         return ControlId::UnityLabel;
     }
-    if (PtInRectXY(l.gateRow, x, y)) {
+    if (PtInRectXY(l.gateKeycap, x, y)) {
         return ControlId::NoiseGate;
     }
     if (PtInRectXY(l.actionButton, x, y)) {
@@ -1174,44 +1189,14 @@ void AppWindow::RenderMain(HDC targetDc) {
     const StreamInfo stream = engine_.GetStreamInfo();
     const MicHealth mic = engine_.GetMicHealth();
 
-    // Measure top bar pills before GDI+ vector pass.
-    const int statusTextW = MeasureTextWidth(memDc, fontSmall_, statusText_.c_str());
-    const int statusPillW = std::min(
-        Scale(210),
-        std::max(Scale(54), Scale(37) + statusTextW));
-    const RECT statusPill{
-        l.statusArea.left,
-        l.statusArea.top + Scale(1),
-        l.statusArea.left + statusPillW,
-        l.statusArea.bottom - Scale(1),
-    };
-
-    wchar_t periodText[32]{};
-    RECT periodPill{};
-    RECT rawPill{};
-    if (running_) {
-        if (stream.periodMs > 0.0) {
-            std::swprintf(periodText, 32, L"%.2f ms", stream.periodMs);
-        } else {
-            std::swprintf(periodText, 32, L"默认周期");
-        }
-        const int periodW = MeasureTextWidth(memDc, fontBadge_, periodText) + Scale(16);
-        periodPill = RECT{
-            l.statusArea.right - periodW,
-            l.statusArea.top + Scale(3),
-            l.statusArea.right,
-            l.statusArea.bottom - Scale(3),
-        };
-        if (stream.rawCapture) {
-            const int rawW = MeasureTextWidth(memDc, fontBadge_, L"RAW") + Scale(14);
-            rawPill = RECT{
-                periodPill.left - Scale(6) - rawW,
-                l.statusArea.top + Scale(3),
-                periodPill.left - Scale(6),
-                l.statusArea.bottom - Scale(3),
-            };
-        }
-    }
+    // Measure status text right inside the display bay.
+    HGDIOBJ oldFont = SelectObject(memDc, fontSmall_);
+    RECT statusMeasure{0, 0, 0, 0};
+    DrawTextW(memDc, statusText_.c_str(), -1, &statusMeasure, DT_SINGLELINE | DT_CALCRECT);
+    SelectObject(memDc, oldFont);
+    const int statusW = statusMeasure.right - statusMeasure.left;
+    const int displayRight = l.displayBay.right - Scale(16);
+    const int statusDotCx = displayRight - statusW - Scale(11);
 
     // 1. GDI+ anti-aliased vector pass.
     {
@@ -1220,74 +1205,54 @@ void AppWindow::RenderMain(HDC targetDc) {
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
         g.Clear(ui::colors::Bg());
 
-        // Top status pill
-        const Gdiplus::Color statusColor = statusKind_ == 1
-            ? ui::colors::Accent()
-            : statusKind_ == 2 ? ui::colors::Error() : ui::colors::Subtle();
-        const Gdiplus::Color statusBg = statusKind_ == 1
-            ? ui::colors::AccentTint(210)
-            : statusKind_ == 2 ? ui::colors::ErrorTint(220) : ui::colors::Card();
-        const Gdiplus::Color statusBorder = statusKind_ == 1
-            ? Gdiplus::Color(255, 45, 78, 59)
-            : statusKind_ == 2 ? Gdiplus::Color(255, 92, 46, 43) : ui::colors::Border();
+        // Recessed Instrument Display Bay
+        const Gdiplus::RectF bayF = ui::ToRectF(l.displayBay);
+        ui::FillRoundedRect(g, bayF, ScaleF(8.0f), ui::colors::Display());
+        ui::StrokeRoundedRect(g, bayF, ScaleF(8.0f), ui::colors::DisplayBorder(), 1.0f);
 
-        ui::FillRoundedRect(g, ui::ToRectF(statusPill), ScaleF(13.0f), statusBg);
-        ui::StrokeRoundedRect(g, ui::ToRectF(statusPill), ScaleF(13.0f), statusBorder, 1.0f);
+        // Status LED Dot (top right of display bay)
+        const Gdiplus::Color dotColor = statusKind_ == 1
+            ? ui::colors::Accent()
+            : statusKind_ == 2 ? ui::colors::Accent() : ui::colors::Subtle();
         ui::DrawGlowDot(
             g,
-            static_cast<float>(statusPill.left + Scale(14)),
-            static_cast<float>(statusPill.top + statusPill.bottom) * 0.5f,
-            ScaleF(3.3f),
-            statusColor,
-            statusKind_ == 1);
+            static_cast<float>(statusDotCx),
+            static_cast<float>(l.displayBay.top + Scale(21)),
+            ScaleF(3.5f),
+            dotColor,
+            statusKind_ == 1 || statusKind_ == 2);
 
-        // Right telemetry pills while running
-        if (running_) {
-            ui::FillRoundedRect(g, ui::ToRectF(periodPill), ScaleF(6.0f), ui::colors::Card());
-            ui::StrokeRoundedRect(g, ui::ToRectF(periodPill), ScaleF(6.0f), ui::colors::Border(), 1.0f);
-            if (stream.rawCapture) {
-                ui::FillRoundedRect(g, ui::ToRectF(rawPill), ScaleF(6.0f), ui::colors::AccentTint(210));
-                ui::StrokeRoundedRect(g, ui::ToRectF(rawPill), ScaleF(6.0f), Gdiplus::Color(255, 48, 86, 65), 1.0f);
-            }
+        // 14-Segment Micro LED Peak Meter (bottom right of display bay)
+        const float meterW = static_cast<float>(l.meterRect.right - l.meterRect.left);
+        const float meterH = static_cast<float>(l.meterRect.bottom - l.meterRect.top);
+        const float segGap = ScaleF(3.0f);
+        const float segW = (meterW - segGap * (kMeterSegments - 1)) / kMeterSegments;
+        const int activeCount = running_
+            ? std::clamp(static_cast<int>(std::lround(meterLevel_ * kMeterSegments)), 0, kMeterSegments)
+            : 0;
+        const int holdIndex = (running_ && peakHoldLevel_ > 0.04f)
+            ? std::clamp(static_cast<int>(std::ceil(peakHoldLevel_ * kMeterSegments)) - 1, 0, kMeterSegments - 1)
+            : -1;
+
+        for (int i = 0; i < kMeterSegments; ++i) {
+            const float sx = static_cast<float>(l.meterRect.left) + i * (segW + segGap);
+            const Gdiplus::RectF seg(sx, static_cast<float>(l.meterRect.top), segW, meterH);
+            const bool isLit = (i < activeCount) || (i == holdIndex);
+            ui::FillRoundedRect(g, seg, ScaleF(1.6f), isLit ? SegmentColor(i) : ui::colors::LedOff());
         }
 
-        // Input Card
-        const Gdiplus::RectF inputCardF = ui::ToRectF(l.inputCard);
-        ui::FillRoundedRect(g, inputCardF, ScaleF(12.0f), ui::colors::Card());
-        ui::StrokeRoundedRect(g, inputCardF, ScaleF(12.0f), ui::colors::Border(), 1.0f);
-
-        // System mic muted badge in input card header
-        if (running_ && mic.muted) {
-            const int badgeW = MeasureTextWidth(memDc, fontTiny_, L"系统麦已静音") + Scale(14);
-            const RECT muteRect{
-                l.deviceCombo.right - badgeW,
-                l.inputCard.top + Scale(10),
-                l.deviceCombo.right,
-                l.inputCard.top + Scale(29),
-            };
-            ui::FillRoundedRect(g, ui::ToRectF(muteRect), ScaleF(9.0f), ui::colors::ErrorTint(230));
-            ui::StrokeRoundedRect(g, ui::ToRectF(muteRect), ScaleF(9.0f), Gdiplus::Color(255, 110, 52, 48), 1.0f);
-        }
-
-        // Device Combo Box
+        // Matte Microphone Selector Bar
         const bool comboHot = !comboDisabled && (hoverControl_ == ControlId::DeviceCombo || popup_ != nullptr);
         const Gdiplus::Color comboFill = comboDisabled
-            ? Gdiplus::Color(255, 16, 20, 18)
-            : comboHot ? ui::colors::ControlHover() : ui::colors::Control();
-        const Gdiplus::Color comboBorder = (popup_ != nullptr || focusControl_ == ControlId::DeviceCombo)
-            ? ui::colors::Accent(200)
-            : comboHot ? ui::colors::BorderStrong() : Gdiplus::Color(255, 40, 50, 45);
-        ui::FillRoundedRect(g, ui::ToRectF(l.deviceCombo), ScaleF(8.0f), comboFill);
-        ui::StrokeRoundedRect(g, ui::ToRectF(l.deviceCombo), ScaleF(8.0f), comboBorder, 1.0f);
+            ? Gdiplus::Color(255, 25, 25, 28)
+            : comboHot ? ui::colors::KeycapHover() : ui::colors::Keycap();
+        const Gdiplus::Color comboBorder = (popup_ != nullptr || (keyboardFocus_ && focusControl_ == ControlId::DeviceCombo))
+            ? ui::colors::BorderStrong()
+            : comboHot ? Gdiplus::Color(255, 72, 72, 82) : ui::colors::KeycapBorder();
+        ui::FillRoundedRect(g, ui::ToRectF(l.deviceCombo), ScaleF(6.0f), comboFill);
+        ui::StrokeRoundedRect(g, ui::ToRectF(l.deviceCombo), ScaleF(6.0f), comboBorder, 1.0f);
 
         const float comboCy = static_cast<float>(l.deviceCombo.top + l.deviceCombo.bottom) * 0.5f;
-        ui::DrawMicIcon(
-            g,
-            static_cast<float>(l.deviceCombo.left + Scale(17)),
-            comboCy,
-            ScaleF(14.0f),
-            comboDisabled ? ui::colors::Dim() : ui::colors::Accent(220),
-            ScaleF(1.4f));
         ui::DrawChevronIcon(
             g,
             static_cast<float>(l.deviceCombo.right - Scale(16)),
@@ -1297,272 +1262,212 @@ void AppWindow::RenderMain(HDC targetDc) {
             comboDisabled ? ui::colors::Dim() : ui::colors::Subtle(),
             ScaleF(1.5f));
 
-        // Level Meter Track + Gradient Fill + Peak Hold Tick
-        const Gdiplus::RectF meterF = ui::ToRectF(l.meterTrack);
-        const float meterRadius = meterF.Height * 0.5f;
-        ui::FillRoundedRect(g, meterF, meterRadius, ui::colors::Track());
-        if (running_ && meterLevel_ > 0.005f) {
-            const float fillW = meterF.Width * std::clamp(meterLevel_, 0.0f, 1.0f);
-            FillMeterGradient(g, meterF, fillW, meterRadius);
-        }
-        if (running_ && peakHoldLevel_ > 0.01f) {
-            const float tickW = std::max(2.0f, ScaleF(2.0f));
-            const float px = std::clamp(
-                meterF.X + meterF.Width * peakHoldLevel_ - tickW * 0.5f,
-                meterF.X,
-                meterF.X + meterF.Width - tickW);
-            const Gdiplus::RectF tickRect(px, meterF.Y - ScaleF(1.0f), tickW, meterF.Height + ScaleF(2.0f));
-            ui::FillRoundedRect(g, tickRect, 1.0f, LevelColorForFraction(peakHoldLevel_));
-        }
-        // Subtle studio dB scale ticks below meter track
-        {
-            Gdiplus::Pen meterTickPen(ui::colors::BorderStrong(160), 1.0f);
-            const float tickDbs[] = {-48.0f, -24.0f, -12.0f, -6.0f, 0.0f};
-            for (float db : tickDbs) {
-                const float pos = (db + 54.0f) / 54.0f;
-                const float tx = (db == 0.0f)
-                    ? (meterF.X + meterF.Width - 0.5f)
-                    : (meterF.X + meterF.Width * pos);
-                g.DrawLine(&meterTickPen, tx, meterF.Y + meterF.Height + ScaleF(1.5f), tx, meterF.Y + meterF.Height + ScaleF(4.0f));
-            }
-        }
-
-        // Control Card
-        const Gdiplus::RectF controlCardF = ui::ToRectF(l.controlCard);
-        ui::FillRoundedRect(g, controlCardF, ScaleF(12.0f), ui::colors::Card());
-        ui::StrokeRoundedRect(g, controlCardF, ScaleF(12.0f), ui::colors::Border(), 1.0f);
-
-        // Volume Slider
-        const Gdiplus::RectF sliderF = ui::ToRectF(l.sliderTrack);
-        const float sliderRadius = sliderF.Height * 0.5f;
+        // Precision Machined Horizontal Fader
+        const Gdiplus::RectF trackF = ui::ToRectF(l.sliderTrack);
         const float fraction = ui::VolumeToSliderFraction(volumePercent_);
-        const float thumbX = sliderF.X + sliderF.Width * fraction;
-        const float sliderCy = sliderF.Y + sliderF.Height * 0.5f;
+        const float thumbX = trackF.X + trackF.Width * fraction;
+        const float trackCy = trackF.Y + trackF.Height * 0.5f;
 
-        ui::FillRoundedRect(g, sliderF, sliderRadius, ui::colors::Track());
-        if (thumbX > sliderF.X + 1.0f) {
-            const Gdiplus::RectF activeF(sliderF.X, sliderF.Y, thumbX - sliderF.X, sliderF.Height);
-            const Gdiplus::Color rightCol = volumePercent_ > 300
-                ? ui::colors::Warning()
-                : ui::colors::Accent();
-            ui::FillRoundedHorizontalGradient(g, activeF, sliderRadius, ui::colors::AccentDeep(), rightCol);
+        // 17 Ruler Ticks above and below the fader track
+        Gdiplus::Pen minorPen(ui::colors::TickMinor(), 1.0f);
+        Gdiplus::Pen majorPen(ui::colors::TickMajor(), std::max(1.0f, ScaleF(1.2f)));
+        for (int i = 0; i <= kRulerTicks; ++i) {
+            const bool isMajor = (i == 0 || i == kRulerTicks / 2 || i == kRulerTicks);
+            const float tx = trackF.X + trackF.Width * (static_cast<float>(i) / kRulerTicks);
+            const float tickH = ScaleF(isMajor ? 6.5f : 3.8f);
+            Gdiplus::Pen& pen = isMajor ? majorPen : minorPen;
+            g.DrawLine(&pen, tx, trackF.Y - ScaleF(5.0f) - tickH, tx, trackF.Y - ScaleF(5.0f));
+            g.DrawLine(&pen, tx, trackF.Y + trackF.Height + ScaleF(5.0f), tx, trackF.Y + trackF.Height + ScaleF(5.0f) + tickH);
         }
 
-        // Unity 100% tick notch on slider track
-        const float unityX = sliderF.X + sliderF.Width * 0.5f;
-        Gdiplus::Pen tickPen(Gdiplus::Color(120, 233, 238, 235), std::max(1.0f, ScaleF(1.2f)));
-        g.DrawLine(&tickPen, unityX, sliderF.Y + sliderF.Height + ScaleF(2.0f), unityX, sliderF.Y + sliderF.Height + ScaleF(6.0f));
-
-        // Slider Thumb
-        const bool sliderActive = draggingSlider_ || hoverControl_ == ControlId::VolumeSlider || focusControl_ == ControlId::VolumeSlider;
-        const float thumbR = ScaleF(sliderActive ? 8.5f : 7.5f);
-        if (sliderActive) {
-            const float haloR = thumbR + ScaleF(4.0f);
-            Gdiplus::SolidBrush halo(Gdiplus::Color(40, 124, 226, 167));
-            g.FillEllipse(&halo, thumbX - haloR, sliderCy - haloR, haloR * 2.0f, haloR * 2.0f);
-        }
-        Gdiplus::SolidBrush thumbBrush(volumePercent_ > 300 ? ui::colors::Warning() : ui::colors::Accent());
-        g.FillEllipse(&thumbBrush, thumbX - thumbR, sliderCy - thumbR, thumbR * 2.0f, thumbR * 2.0f);
-        Gdiplus::Pen thumbEdge(ui::colors::Bg(), std::max(1.0f, ScaleF(1.5f)));
-        g.DrawEllipse(&thumbEdge, thumbX - thumbR, sliderCy - thumbR, thumbR * 2.0f, thumbR * 2.0f);
-        Gdiplus::SolidBrush thumbCore(ui::colors::White(225));
-        const float coreR = ScaleF(2.4f);
-        g.FillEllipse(&thumbCore, thumbX - coreR, sliderCy - coreR, coreR * 2.0f, coreR * 2.0f);
-
-        // Card divider
-        Gdiplus::Pen divPen(ui::colors::Divider(), 1.0f);
-        const float divY = static_cast<float>(l.controlCard.top + Scale(84));
-        g.DrawLine(&divPen, static_cast<float>(l.deviceCombo.left), divY, static_cast<float>(l.deviceCombo.right), divY);
-
-        // Noise Gate Row Hover
-        if (hoverControl_ == ControlId::NoiseGate || focusControl_ == ControlId::NoiseGate) {
-            ui::FillRoundedRect(g, ui::ToRectF(l.gateRow), ScaleF(8.0f), ui::colors::CardHover());
-            if (focusControl_ == ControlId::NoiseGate) {
-                ui::StrokeRoundedRect(g, ui::ToRectF(l.gateRow), ScaleF(8.0f), ui::colors::Accent(140), 1.0f);
-            }
+        // Recessed slider slot + active fill
+        ui::FillRoundedRect(g, trackF, trackF.Height * 0.5f, ui::colors::Track());
+        ui::StrokeRoundedRect(g, trackF, trackF.Height * 0.5f, Gdiplus::Color(255, 38, 38, 43), 1.0f);
+        if (thumbX > trackF.X + 1.0f) {
+            const Gdiplus::RectF activeF(trackF.X, trackF.Y, thumbX - trackF.X, trackF.Height);
+            ui::FillRoundedRect(g, activeF, trackF.Height * 0.5f, ui::colors::TrackFill());
         }
 
-        // Capsule Toggle Switch
-        const Gdiplus::RectF swF = ui::ToRectF(l.gateSwitch);
-        const float swRadius = swF.Height * 0.5f;
-        if (gateEnabled_) {
-            ui::FillRoundedRect(g, swF, swRadius, ui::colors::Accent());
-        } else {
-            ui::FillRoundedRect(g, swF, swRadius, ui::colors::Track());
-            ui::StrokeRoundedRect(g, swF, swRadius, ui::colors::BorderStrong(), 1.0f);
-        }
-        const float knobPad = ScaleF(3.0f);
-        const float knobD = swF.Height - knobPad * 2.0f;
-        const float knobX = gateEnabled_ ? (swF.X + swF.Width - knobPad - knobD) : (swF.X + knobPad);
-        Gdiplus::SolidBrush knobBrush(gateEnabled_ ? ui::colors::AccentDark() : ui::colors::Subtle());
-        g.FillEllipse(&knobBrush, knobX, swF.Y + knobPad, knobD, knobD);
+        // Rectangular Machined Fader Cap
+        const bool sliderActive = draggingSlider_ || hoverControl_ == ControlId::VolumeSlider ||
+            (keyboardFocus_ && focusControl_ == ControlId::VolumeSlider);
+        ui::DrawFaderCap(
+            g,
+            thumbX,
+            trackCy,
+            ScaleF(18.0f),
+            ScaleF(24.0f),
+            sliderActive,
+            draggingSlider_,
+            ScaleF(1.0f));
 
-        // Primary Action Button
+        // Left Keycap: Noise Gate Toggle Switch (rectangular mechanical slide switch)
+        const Gdiplus::RectF gateF = ui::ToRectF(l.gateKeycap);
+        const bool gateHot = hoverControl_ == ControlId::NoiseGate;
+        const bool gatePress = pressControl_ == ControlId::NoiseGate;
+        const Gdiplus::Color gateFill = gatePress
+            ? ui::colors::KeycapPress()
+            : gateHot ? ui::colors::KeycapHover() : ui::colors::Keycap();
+        const Gdiplus::Color gateBorder = (keyboardFocus_ && focusControl_ == ControlId::NoiseGate)
+            ? ui::colors::Accent(170)
+            : gateHot ? ui::colors::BorderStrong() : ui::colors::KeycapBorder();
+        // Bottom bevel lip
+        if (!gatePress) {
+            ui::FillRoundedRect(
+                g,
+                Gdiplus::RectF(gateF.X, gateF.Y + ScaleF(1.5f), gateF.Width, gateF.Height),
+                ScaleF(7.0f),
+                ui::colors::KeycapBevel());
+        }
+        ui::FillRoundedRect(g, gateF, ScaleF(7.0f), gateFill);
+        ui::StrokeRoundedRect(g, gateF, ScaleF(7.0f), gateBorder, 1.0f);
+
+        ui::DrawSlideSwitch(g, ui::ToRectF(l.gateSwitch), gateAnim_, gateHot, ScaleF(1.0f));
+
+        // Right Primary Mechanical Keycap: Start / Stop
         const Gdiplus::RectF btnF = ui::ToRectF(l.actionButton);
         const bool btnHot = !actionDisabled && hoverControl_ == ControlId::ActionButton;
         const bool btnPress = !actionDisabled && pressControl_ == ControlId::ActionButton;
         if (actionDisabled) {
-            ui::FillRoundedRect(g, btnF, ScaleF(10.0f), ui::colors::Card());
-            ui::StrokeRoundedRect(g, btnF, ScaleF(10.0f), ui::colors::Border(), 1.0f);
+            ui::FillRoundedRect(g, btnF, ScaleF(7.0f), Gdiplus::Color(255, 27, 27, 31));
+            ui::StrokeRoundedRect(g, btnF, ScaleF(7.0f), ui::colors::Border(), 1.0f);
         } else if (running_) {
             const Gdiplus::Color fill = btnPress
-                ? Gdiplus::Color(255, 22, 26, 24)
-                : btnHot ? Gdiplus::Color(255, 34, 41, 37) : ui::colors::Control();
+                ? ui::colors::KeycapPress()
+                : btnHot ? Gdiplus::Color(255, 44, 44, 50) : Gdiplus::Color(255, 35, 35, 40);
             const Gdiplus::Color border = btnHot
-                ? Gdiplus::Color(255, 130, 72, 68)
+                ? Gdiplus::Color(255, 130, 68, 52)
                 : ui::colors::BorderStrong();
-            ui::FillRoundedRect(g, btnF, ScaleF(10.0f), fill);
-            ui::StrokeRoundedRect(g, btnF, ScaleF(10.0f), border, 1.0f);
+            ui::FillRoundedRect(g, btnF, ScaleF(7.0f), fill);
+            ui::StrokeRoundedRect(g, btnF, ScaleF(7.0f), border, 1.0f);
+            ui::DrawStopIcon(
+                g,
+                btnF.X + btnF.Width - ScaleF(20.0f),
+                btnF.Y + btnF.Height * 0.5f,
+                ScaleF(11.0f),
+                ui::colors::Accent());
         } else {
-            const Gdiplus::Color topCol = btnPress
-                ? Gdiplus::Color(255, 102, 200, 143)
-                : btnHot ? Gdiplus::Color(255, 150, 242, 189) : ui::colors::AccentTop();
-            const Gdiplus::Color botCol = btnPress
-                ? Gdiplus::Color(255, 86, 178, 124)
-                : btnHot ? Gdiplus::Color(255, 126, 226, 168) : ui::colors::AccentBottom();
-            ui::FillRoundedVerticalGradient(g, btnF, ScaleF(10.0f), topCol, botCol);
-        }
-        if (focusControl_ == ControlId::ActionButton && !actionDisabled) {
-            ui::StrokeRoundedRect(g, btnF, ScaleF(10.0f), ui::colors::White(120), ScaleF(1.4f));
-        }
-
-        // Action Button Icon + centered position
-        const wchar_t* btnLabel = starting_ ? L"正在启动…" : running_ ? L"停止监听" : L"开始监听";
-        const int btnTextW = MeasureTextWidth(memDc, fontBodyBold_, btnLabel);
-        const float iconSize = ScaleF(14.0f);
-        const float iconGap = ScaleF(8.0f);
-        const float totalW = iconSize + iconGap + static_cast<float>(btnTextW);
-        const float startX = btnF.X + (btnF.Width - totalW) * 0.5f;
-        const float btnCy = btnF.Y + btnF.Height * 0.5f;
-        if (!starting_) {
-            if (running_) {
-                ui::DrawStopIcon(g, startX + iconSize * 0.5f, btnCy, iconSize * 0.85f, ui::colors::Error());
-            } else {
-                ui::DrawWaveIcon(
+            if (!btnPress) {
+                ui::FillRoundedRect(
                     g,
-                    startX + iconSize * 0.5f,
-                    btnCy,
-                    iconSize,
-                    actionDisabled ? ui::colors::Dim() : ui::colors::AccentDark(),
-                    ScaleF(1.7f));
+                    Gdiplus::RectF(btnF.X, btnF.Y + ScaleF(1.5f), btnF.Width, btnF.Height),
+                    ScaleF(7.0f),
+                    ui::colors::KeycapBevel());
             }
+            if (btnHot) {
+                ui::FillRoundedRect(g, btnF, ScaleF(7.0f), ui::colors::KeycapLightHot());
+            } else if (btnPress) {
+                ui::FillRoundedRect(g, btnF, ScaleF(7.0f), Gdiplus::Color(255, 214, 214, 219));
+            } else {
+                ui::FillRoundedVerticalGradient(g, btnF, ScaleF(7.0f), ui::colors::KeycapLightTop(), ui::colors::KeycapLightBot());
+            }
+            // Surgical signal-orange pip on the off-white keycap
+            ui::DrawGlowDot(
+                g,
+                btnF.X + btnF.Width - ScaleF(19.0f),
+                btnF.Y + btnF.Height * 0.5f,
+                ScaleF(3.5f),
+                ui::colors::Accent(),
+                false);
+        }
+        if (keyboardFocus_ && focusControl_ == ControlId::ActionButton && !actionDisabled) {
+            ui::StrokeRoundedRect(g, btnF, ScaleF(7.0f), ui::colors::Accent(170), ScaleF(1.4f));
         }
     }
 
-    // 2. Native GDI ClearType text pass (crisp subpixel typography).
-    const int statusTextLeft = statusPill.left + Scale(24);
-    RECT statusTextRect{statusTextLeft, statusPill.top, statusPill.right - Scale(10), statusPill.bottom};
-    const COLORREF statusTextColor = statusKind_ == 1
-        ? ui::kColorRefAccent
-        : statusKind_ == 2 ? ui::kColorRefError : ui::kColorRefText;
-    DrawTextBox(memDc, fontSmall_, statusTextColor, statusTextRect, statusText_.c_str(),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    if (running_) {
-        DrawTextBox(memDc, fontBadge_, ui::kColorRefText, periodPill, periodText,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (stream.rawCapture) {
-            DrawTextBox(memDc, fontBadge_, ui::kColorRefAccent, rawPill, L"RAW",
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-    }
-
-    // Input Card Header
-    RECT inputHeaderLeft{l.deviceCombo.left, l.inputCard.top + Scale(10), l.deviceCombo.left + Scale(120), l.inputCard.top + Scale(29)};
-    DrawTextBox(memDc, fontSmall_, ui::kColorRefSubtle, inputHeaderLeft, L"输入麦克风",
+    // 2. Native GDI ClearType text pass.
+    // Display Bay left: micro label + giant tabular readout
+    RECT gainLabelRect{l.displayBay.left + Scale(16), l.displayBay.top + Scale(12), l.displayBay.left + Scale(160), l.displayBay.top + Scale(28)};
+    DrawTextBox(memDc, fontTiny_, ui::kColorRefSubtle, gainLabelRect, L"GAIN · 监听音量",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
+    wchar_t volText[16];
+    _snwprintf(volText, 15, L"%d%%", volumePercent_);
+    volText[15] = L'\0';
+    RECT readoutRect{l.displayBay.left + Scale(15), l.displayBay.top + Scale(32), l.displayBay.left + Scale(185), l.displayBay.bottom - Scale(10)};
+    DrawTextBox(memDc, fontReadout_, ui::kColorRefText, readoutRect, volText,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // Display Bay right: status + live telemetry
+    RECT statusRect{statusDotCx + Scale(7), l.displayBay.top + Scale(12), displayRight, l.displayBay.top + Scale(30)};
+    const COLORREF statusTextColor = statusKind_ == 2
+        ? ui::kColorRefAccent
+        : statusKind_ == 1 ? ui::kColorRefText : ui::kColorRefSubtle;
+    DrawTextBox(memDc, fontSmall_, statusTextColor, statusRect, statusText_.c_str(),
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
     if (running_) {
+        wchar_t telemetry[64]{};
+        COLORREF telColor = ui::kColorRefDim;
         if (mic.muted) {
-            const int badgeW = MeasureTextWidth(memDc, fontTiny_, L"系统麦已静音") + Scale(14);
-            RECT muteRect{l.deviceCombo.right - badgeW, l.inputCard.top + Scale(10), l.deviceCombo.right, l.inputCard.top + Scale(29)};
-            DrawTextBox(memDc, fontTiny_, ui::kColorRefError, muteRect, L"系统麦已静音",
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        } else if (mic.volumePercent >= 0) {
-            wchar_t micText[32];
-            std::swprintf(micText, 32, L"系统麦 %d%%", mic.volumePercent);
-            RECT micRect{l.deviceCombo.right - Scale(110), l.inputCard.top + Scale(10), l.deviceCombo.right, l.inputCard.top + Scale(29)};
-            DrawTextBox(memDc, fontTiny_, ui::kColorRefSubtle, micRect, micText,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            _snwprintf(telemetry, 63, L"系统麦已静音");
+            telColor = ui::kColorRefAccent;
+        } else {
+            wchar_t periodPart[24]{};
+            if (stream.periodMs > 0.0) {
+                _snwprintf(periodPart, 23, L"%.2fms", stream.periodMs);
+            } else {
+                _snwprintf(periodPart, 23, L"默认");
+            }
+            periodPart[23] = L'\0';
+            if (stream.rawCapture && mic.volumePercent >= 0) {
+                _snwprintf(telemetry, 63, L"%ls · RAW · 麦%d%%", periodPart, mic.volumePercent);
+            } else if (stream.rawCapture) {
+                _snwprintf(telemetry, 63, L"%ls · RAW", periodPart);
+            } else if (mic.volumePercent >= 0) {
+                _snwprintf(telemetry, 63, L"%ls · 麦%d%%", periodPart, mic.volumePercent);
+            } else {
+                _snwprintf(telemetry, 63, L"%ls", periodPart);
+            }
         }
+        telemetry[63] = L'\0';
+        RECT telRect{l.displayBay.left + Scale(165), l.displayBay.top + Scale(32), displayRight, l.displayBay.top + Scale(48)};
+        DrawTextBox(memDc, fontMono_, telColor, telRect, telemetry,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Device Name inside Combo Box
+    // Microphone Selector Name
     std::wstring deviceName = L"无可用麦克风";
     if (selectedDeviceIndex_ >= 0 && static_cast<size_t>(selectedDeviceIndex_) < devices_.size()) {
         deviceName = devices_[selectedDeviceIndex_].name;
     }
-    RECT deviceTextRect{l.deviceCombo.left + Scale(32), l.deviceCombo.top, l.deviceCombo.right - Scale(28), l.deviceCombo.bottom};
+    RECT deviceTextRect{l.deviceCombo.left + Scale(14), l.deviceCombo.top, l.deviceCombo.right - Scale(30), l.deviceCombo.bottom};
     DrawTextBox(memDc, fontBody_, comboDisabled ? ui::kColorRefDim : ui::kColorRefText, deviceTextRect,
         deviceName.c_str(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    // dB Scale Labels under Level Meter
-    struct DbMark { float db; const wchar_t* label; };
-    const DbMark dbMarks[] = {
-        {-48.0f, L"-48"},
-        {-24.0f, L"-24"},
-        {-12.0f, L"-12"},
-        {-6.0f,  L"-6"},
-        {0.0f,   L"0"},
-    };
-    const int meterW = l.meterTrack.right - l.meterTrack.left;
-    for (const auto& mark : dbMarks) {
-        const float pos = (mark.db + 54.0f) / 54.0f;
-        const int cx = l.meterTrack.left + static_cast<int>(std::lround(meterW * pos));
-        const bool isRightEdge = (mark.db == 0.0f);
-        RECT rc{
-            isRightEdge ? cx - Scale(24) : cx - Scale(14),
-            l.meterLabels.top,
-            isRightEdge ? cx : cx + Scale(14),
-            l.meterLabels.bottom,
-        };
-        DrawTextBox(memDc, fontTiny_, ui::kColorRefDim, rc, mark.label,
-            (isRightEdge ? DT_RIGHT : DT_CENTER) | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    // Volume Header
-    RECT volLabel{l.deviceCombo.left, l.controlCard.top + Scale(13), l.deviceCombo.left + Scale(120), l.controlCard.top + Scale(33)};
-    DrawTextBox(memDc, fontSmall_, ui::kColorRefSubtle, volLabel, L"监听音量",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    wchar_t volText[16];
-    std::swprintf(volText, 16, L"%d%%", volumePercent_);
-    const COLORREF volColor = volumePercent_ > 300
-        ? ui::kColorRefWarning
-        : volumePercent_ > 100 ? ui::kColorRefAccent : ui::kColorRefText;
-    DrawTextBox(memDc, fontValue_, volColor, l.volumeValue, volText,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
-    // Slider Scale Labels (0% / 100% / 800%)
+    // Fader Scale Labels (0% / 100% / 800%)
     RECT leftScale{l.sliderTrack.left, l.unityLabel.top, l.sliderTrack.left + Scale(40), l.unityLabel.bottom};
-    RECT rightScale{l.sliderTrack.right - Scale(46), l.unityLabel.top, l.sliderTrack.right, l.unityLabel.bottom};
+    RECT rightScale{l.sliderTrack.right - Scale(48), l.unityLabel.top, l.sliderTrack.right, l.unityLabel.bottom};
     DrawTextBox(memDc, fontTiny_, ui::kColorRefDim, leftScale, L"0%", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     const bool unityHot = hoverControl_ == ControlId::UnityLabel || volumePercent_ == 100;
-    DrawTextBox(memDc, fontTiny_, unityHot ? ui::kColorRefAccent : ui::kColorRefSubtle, l.unityLabel, L"100%",
+    DrawTextBox(memDc, fontTiny_, unityHot ? ui::kColorRefText : ui::kColorRefSubtle, l.unityLabel, L"100%",
         DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     DrawTextBox(memDc, fontTiny_, ui::kColorRefDim, rightScale, L"800%", DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
-    // Noise Gate Text
-    RECT gateTitle{l.deviceCombo.left, l.gateRow.top + Scale(3), l.gateSwitch.left - Scale(12), l.gateRow.top + Scale(22)};
-    RECT gateSub{l.deviceCombo.left, l.gateRow.top + Scale(21), l.gateSwitch.left - Scale(12), l.gateRow.bottom - Scale(2)};
-    DrawTextBox(memDc, fontBody_, ui::kColorRefText, gateTitle, L"轻量噪声门", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    DrawTextBox(memDc, fontTiny_, ui::kColorRefDim, gateSub, L"静音间隙自动压低底噪", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // Noise Gate Keycap Label + Threshold Readout
+    const int gateTextLeft = l.gateKeycap.left + Scale(15);
+    const int gateTextRight = l.gateSwitch.left - Scale(6);
+    RECT gateLabelRect{gateTextLeft, l.gateKeycap.top + Scale(4), gateTextRight, l.gateKeycap.top + Scale(23)};
+    DrawTextBox(memDc, fontBodyBold_, ui::kColorRefText, gateLabelRect, L"噪声门",
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // Action Button Label
+    wchar_t gateDbText[16];
+    _snwprintf(gateDbText, 15, L"%d dB", gateThresholdDb_);
+    gateDbText[15] = L'\0';
+    const bool gateTextActive = gateEnabled_ || hoverControl_ == ControlId::NoiseGate ||
+        (keyboardFocus_ && focusControl_ == ControlId::NoiseGate);
+    const COLORREF gateDbColor = gateTextActive ? RGB(120, 120, 130) : RGB(82, 82, 91);
+    RECT gateDbRect{gateTextLeft, l.gateKeycap.top + Scale(22), gateTextRight, l.gateKeycap.bottom - Scale(4)};
+    DrawTextBox(memDc, fontMono_, gateDbColor, gateDbRect, gateDbText,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // Primary Keycap Label
     const wchar_t* btnLabel = starting_ ? L"正在启动…" : running_ ? L"停止监听" : L"开始监听";
-    const int btnTextW = MeasureTextWidth(memDc, fontBodyBold_, btnLabel);
-    const int btnW = l.actionButton.right - l.actionButton.left;
-    const int iconSize = starting_ ? 0 : Scale(14);
-    const int iconGap = starting_ ? 0 : Scale(8);
-    const int textLeft = l.actionButton.left + (btnW - (iconSize + iconGap + btnTextW)) / 2 + iconSize + iconGap;
-    RECT btnTextRect{textLeft, l.actionButton.top, l.actionButton.right, l.actionButton.bottom};
     const COLORREF btnTextColor = actionDisabled
         ? ui::kColorRefDim
-        : running_ ? ui::kColorRefText : ui::kColorRefAccentDark;
-    DrawTextBox(memDc, fontBodyBold_, btnTextColor, btnTextRect, btnLabel, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    // Footer Hint
-    DrawTextBox(memDc, fontTiny_, ui::kColorRefDim, l.footer, L"共享低延迟 · 建议使用有线耳机",
+        : running_ ? ui::kColorRefText : ui::kColorRefKeycapText;
+    RECT btnTextRect{l.actionButton.left, l.actionButton.top, l.actionButton.right - Scale(10), l.actionButton.bottom};
+    DrawTextBox(memDc, fontBodyBold_, btnTextColor, btnTextRect, btnLabel,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     BitBlt(targetDc, 0, 0, width, height, memDc, 0, 0, SRCCOPY);
@@ -1591,7 +1496,7 @@ void AppWindow::RenderPopup(HWND popup, HDC targetDc) {
         Gdiplus::Graphics g(memDc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-        g.Clear(ui::colors::Card());
+        g.Clear(ui::colors::Display());
         ui::StrokeRoundedRect(g, ui::ToRectF(client), ScaleF(4.0f), ui::colors::BorderStrong(), 1.0f);
 
         for (int row = 0; row < visible; ++row) {
@@ -1605,9 +1510,9 @@ void AppWindow::RenderPopup(HWND popup, HDC targetDc) {
             const bool selected = (idx == selectedDeviceIndex_);
 
             if (hovered) {
-                ui::FillRoundedRect(g, ui::ToRectF(itemRect), ScaleF(6.0f), ui::colors::ControlHover());
+                ui::FillRoundedRect(g, ui::ToRectF(itemRect), ScaleF(5.0f), ui::colors::KeycapHover());
             } else if (selected) {
-                ui::FillRoundedRect(g, ui::ToRectF(itemRect), ScaleF(6.0f), ui::colors::AccentTint(160));
+                ui::FillRoundedRect(g, ui::ToRectF(itemRect), ScaleF(5.0f), ui::colors::Keycap());
             }
             if (selected) {
                 ui::DrawCheckIcon(
@@ -1620,7 +1525,6 @@ void AppWindow::RenderPopup(HWND popup, HDC targetDc) {
             }
         }
 
-        // Scrollbar indicator if list overflows
         const int total = static_cast<int>(devices_.size());
         if (total > visible) {
             const float trackTop = static_cast<float>(pad);
@@ -1646,7 +1550,7 @@ void AppWindow::RenderPopup(HWND popup, HDC targetDc) {
         DrawTextBox(
             memDc,
             selected ? fontBodyBold_ : fontBody_,
-            selected ? ui::kColorRefAccent : ui::kColorRefText,
+            selected ? ui::kColorRefText : ui::kColorRefSubtle,
             textRect,
             devices_[idx].name.c_str(),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -1666,11 +1570,11 @@ void AppWindow::UpdateFonts() {
         target = next;
     };
     swap(fontBody_, CreateUiFont(Scale(13), FW_NORMAL, L"Microsoft YaHei UI"));
-    swap(fontBodyBold_, CreateUiFont(Scale(14), FW_SEMIBOLD, L"Microsoft YaHei UI"));
+    swap(fontBodyBold_, CreateUiFont(Scale(13), FW_SEMIBOLD, L"Microsoft YaHei UI"));
     swap(fontSmall_, CreateUiFont(Scale(12), FW_NORMAL, L"Microsoft YaHei UI"));
     swap(fontTiny_, CreateUiFont(Scale(11), FW_NORMAL, L"Microsoft YaHei UI"));
-    swap(fontValue_, CreateUiFont(Scale(19), FW_SEMIBOLD, L"Segoe UI"));
-    swap(fontBadge_, CreateUiFont(Scale(11), FW_SEMIBOLD, L"Segoe UI"));
+    swap(fontReadout_, CreateUiFont(Scale(38), FW_SEMIBOLD, L"Segoe UI"));
+    swap(fontMono_, CreateUiFont(Scale(11), FW_NORMAL, L"Segoe UI"));
 }
 
 int AppWindow::Scale(int value) const {

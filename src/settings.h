@@ -7,6 +7,7 @@ struct AppSettings {
     std::wstring inputId;
     int volumePercent = 50;
     bool noiseGate = false;
+    int gateThresholdDb = -50;
 };
 
 std::wstring GetSettingsPath();

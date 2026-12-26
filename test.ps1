@@ -16,6 +16,9 @@ $output = Join-Path $outputDirectory 'JiantingTests.exe'
 $arguments = @(
     '-std=c++20',
     '-Os',
+    '-fno-exceptions',
+    '-fno-rtti',
+    '-D_GLIBCXX_ASSERTIONS',
     '-Wall',
     '-Wextra',
     '-DUNICODE',

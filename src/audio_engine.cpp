@@ -15,10 +15,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
-#include <mutex>
-#include <thread>
+#include <cwchar>
+#include <process.h>
 
 namespace {
 class EndpointVolumeWatcher final : public IAudioEndpointVolumeCallback {
@@ -242,7 +241,8 @@ std::wstring FormatRunningStatus(UINT32 renderPeriod, uint32_t sampleRate, bool 
     std::wstring status;
     if (renderPeriod > 0 && sampleRate > 0) {
         wchar_t text[64];
-        std::swprintf(text, 64, L"正在监听 · %.2f ms", 1000.0 * renderPeriod / sampleRate);
+        _snwprintf(text, 63, L"正在监听 · %.2f ms", 1000.0 * renderPeriod / sampleRate);
+        text[63] = L'\0';
         status = text;
     } else {
         status = L"正在监听 · 默认周期";
@@ -255,17 +255,17 @@ std::wstring FormatRunningStatus(UINT32 renderPeriod, uint32_t sampleRate, bool 
 } // namespace
 
 struct AudioEngine::Impl {
-    std::thread worker;
+    UniqueHandle workerHandle;
     UniqueHandle stopEvent;
-    std::mutex mutex;
-    std::condition_variable startCondition;
-    bool startFinished = false;
+    UniqueHandle startDoneEvent;
+    std::wstring startInputId;
     bool startSucceeded = false;
     std::wstring startMessage;
     AudioEventCallback callback = nullptr;
     void* context = nullptr;
     std::atomic<float> volume{0.5f};
     std::atomic<bool> noiseGate{false};
+    std::atomic<int> noiseGateThresholdDb{-50};
     std::atomic<bool> running{false};
     std::atomic<float> inputPeak{0.0f};
     std::atomic<int> micVolumePercent{-1};
@@ -275,14 +275,17 @@ struct AudioEngine::Impl {
 
     ~Impl() { Stop(); }
 
+    static unsigned __stdcall ThreadEntry(void* param) {
+        static_cast<Impl*>(param)->Run();
+        return 0;
+    }
+
     void SignalStart(bool succeeded, const std::wstring& message = {}) {
-        {
-            std::lock_guard lock(mutex);
-            startSucceeded = succeeded;
-            startMessage = message;
-            startFinished = true;
+        startSucceeded = succeeded;
+        startMessage = message;
+        if (startDoneEvent) {
+            SetEvent(startDoneEvent.Get());
         }
-        startCondition.notify_one();
     }
 
     void Notify(AudioState state, const std::wstring& message) {
@@ -401,35 +404,34 @@ struct AudioEngine::Impl {
             return false;
         }
         stopEvent.Reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-        if (!stopEvent) {
-            statusOrError = L"无法创建音频停止事件";
+        startDoneEvent.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!stopEvent || !startDoneEvent) {
+            stopEvent.Reset();
+            startDoneEvent.Reset();
+            statusOrError = L"无法创建音频同步事件";
             return false;
         }
 
         callback = eventCallback;
         context = eventContext;
+        startInputId = inputId;
+        startSucceeded = false;
+        startMessage.clear();
         ResetTelemetry();
-        {
-            std::lock_guard lock(mutex);
-            startFinished = false;
-            startSucceeded = false;
-            startMessage.clear();
-        }
-        try {
-            worker = std::thread([this, inputId] { Run(inputId); });
-        } catch (...) {
+
+        const uintptr_t handle = _beginthreadex(nullptr, 0, &Impl::ThreadEntry, this, 0, nullptr);
+        if (handle == 0) {
             stopEvent.Reset();
+            startDoneEvent.Reset();
             statusOrError = L"无法创建音频线程";
             return false;
         }
+        workerHandle.Reset(reinterpret_cast<HANDLE>(handle));
 
-        bool succeeded = false;
-        {
-            std::unique_lock lock(mutex);
-            startCondition.wait(lock, [this] { return startFinished; });
-            succeeded = startSucceeded;
-            statusOrError = startMessage;
-        }
+        WaitForSingleObject(startDoneEvent.Get(), INFINITE);
+        const bool succeeded = startSucceeded;
+        statusOrError = startMessage;
+        startDoneEvent.Reset();
         if (!succeeded) {
             Stop();
             return false;
@@ -441,15 +443,18 @@ struct AudioEngine::Impl {
         if (stopEvent) {
             SetEvent(stopEvent.Get());
         }
-        if (worker.joinable()) {
-            worker.join();
+        if (workerHandle) {
+            WaitForSingleObject(workerHandle.Get(), INFINITE);
+            workerHandle.Reset();
         }
         stopEvent.Reset();
+        startDoneEvent.Reset();
         running.store(false, std::memory_order_relaxed);
         ResetTelemetry();
     }
 
-    void Run(const std::wstring& inputId) {
+    void Run() {
+        const std::wstring inputId = startInputId;
         ComApartment apartment;
         if (!apartment.usable()) {
             SignalStart(false, MakeError(L"无法初始化音频线程", apartment.result()));
@@ -556,6 +561,8 @@ struct AudioEngine::Impl {
             renderInit.pcmFormat,
             targetFrames,
             volume.load(std::memory_order_relaxed));
+        pipeline.SetNoiseGateThresholdDb(
+            static_cast<float>(noiseGateThresholdDb.load(std::memory_order_relaxed)));
 
         auto pumpCapture = [&]() -> HRESULT {
             UINT32 packetFrames = 0;
@@ -572,10 +579,7 @@ struct AudioEngine::Impl {
                     pipeline.OnCaptureDiscontinuity();
                 }
                 const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-                const float peak = pipeline.PushCapture(data, frames, silent);
-                if (peak > 0.0f) {
-                    RecordPeak(peak);
-                }
+                pipeline.PushCapture(data, frames, silent);
                 captureResult = resources.capture->ReleaseBuffer(frames);
                 if (FAILED(captureResult)) {
                     break;
@@ -596,11 +600,18 @@ struct AudioEngine::Impl {
             if (FAILED(renderResult)) {
                 return renderResult;
             }
+            pipeline.SetNoiseGateThresholdDb(
+                static_cast<float>(noiseGateThresholdDb.load(std::memory_order_relaxed)));
+            float postGatePeak = 0.0f;
             const size_t read = pipeline.PullRender(
                 renderData,
                 frames,
                 volume.load(std::memory_order_relaxed),
-                noiseGate.load(std::memory_order_relaxed));
+                noiseGate.load(std::memory_order_relaxed),
+                &postGatePeak);
+            if (postGatePeak > 0.0f) {
+                RecordPeak(postGatePeak);
+            }
             return resources.render->ReleaseBuffer(frames, read == 0 ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
         };
 
@@ -689,6 +700,10 @@ void AudioEngine::SetVolume(float normalized) noexcept {
 
 void AudioEngine::SetNoiseGateEnabled(bool enabled) noexcept {
     impl_->noiseGate.store(enabled, std::memory_order_relaxed);
+}
+
+void AudioEngine::SetNoiseGateThresholdDb(int openDb) noexcept {
+    impl_->noiseGateThresholdDb.store(std::clamp(openDb, -60, -24), std::memory_order_relaxed);
 }
 
 float AudioEngine::TakeInputPeak() noexcept {

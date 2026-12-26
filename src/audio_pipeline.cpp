@@ -20,6 +20,7 @@ void AudioPipeline::Configure(
         captureFormat_.sampleRate, captureFormat_.channels,
         renderFormat_.sampleRate, renderFormat_.channels);
     gate_.Reset(renderFormat_.sampleRate, renderFormat_.channels);
+    gate_.SetThresholdDb(lastGateThresholdDb_);
 
     const size_t initialCaptureSamples = std::max<size_t>(
         static_cast<size_t>(captureFormat_.sampleRate) / 20,
@@ -36,6 +37,14 @@ void AudioPipeline::OnCaptureDiscontinuity() {
     converter_.Reset(
         captureFormat_.sampleRate, captureFormat_.channels,
         renderFormat_.sampleRate, renderFormat_.channels);
+}
+
+void AudioPipeline::SetNoiseGateThresholdDb(float openDb) noexcept {
+    const float clamped = std::clamp(openDb, -60.0f, -24.0f);
+    if (clamped != lastGateThresholdDb_) {
+        lastGateThresholdDb_ = clamped;
+        gate_.SetThresholdDb(clamped);
+    }
 }
 
 float AudioPipeline::PushCapture(const BYTE* data, size_t frames, bool silent) {
@@ -63,8 +72,16 @@ float AudioPipeline::PushCapture(const BYTE* data, size_t frames, bool silent) {
     return packetPeak;
 }
 
-size_t AudioPipeline::PullRender(BYTE* output, size_t frames, float targetGain, bool noiseGateEnabled) {
+size_t AudioPipeline::PullRender(
+    BYTE* output,
+    size_t frames,
+    float targetGain,
+    bool noiseGateEnabled,
+    float* outPostGatePeak) {
     if (frames == 0 || renderFormat_.channels == 0 || output == nullptr) {
+        if (outPostGatePeak) {
+            *outPostGatePeak = 0.0f;
+        }
         return 0;
     }
     const size_t sampleCount = frames * renderFormat_.channels;
@@ -84,6 +101,16 @@ size_t AudioPipeline::PullRender(BYTE* output, size_t frames, float targetGain, 
     }
 
     gate_.Process(renderScratch_.data(), frames, noiseGateEnabled);
+
+    if (outPostGatePeak) {
+        float postGatePeak = 0.0f;
+        if (read > 0) {
+            for (size_t i = 0; i < sampleCount; ++i) {
+                postGatePeak = std::max(postGatePeak, std::abs(renderScratch_[i]));
+            }
+        }
+        *outPostGatePeak = postGatePeak;
+    }
 
     const float clampedTarget = std::clamp(targetGain, 0.0f, 8.0f);
     const float gainStep = 1.0f / std::max(1.0f, static_cast<float>(renderFormat_.sampleRate) * 0.005f);

@@ -35,4 +35,10 @@ inline int SliderFractionToVolume(float fraction, bool snapUnity = false) noexce
     return std::clamp(100 + static_cast<int>(std::lround((clamped - 0.5f) * 1400.0f)), 100, 800);
 }
 
+inline float EaseOutCubic(float t) noexcept {
+    const float clamped = std::clamp(t, 0.0f, 1.0f);
+    const float inv = 1.0f - clamped;
+    return 1.0f - inv * inv * inv;
+}
+
 } // namespace ui

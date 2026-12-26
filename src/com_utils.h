@@ -4,6 +4,7 @@
 #include <objbase.h>
 
 #include <cstdio>
+#include <cwchar>
 #include <string>
 
 template <typename T>
@@ -161,7 +162,8 @@ private:
 
 inline std::wstring HresultText(HRESULT result) {
     wchar_t text[32];
-    std::swprintf(text, 32, L"0x%08lX", static_cast<unsigned long>(result));
+    _snwprintf(text, 31, L"0x%08lX", static_cast<unsigned long>(result));
+    text[31] = L'\0';
     return text;
 }
 
