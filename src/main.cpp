@@ -1,6 +1,6 @@
 #include "app_window.h"
+#include "ui_theme.h"
 
-#include <commctrl.h>
 #include <objbase.h>
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
@@ -10,8 +10,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         return 1;
     }
 
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
-    InitCommonControlsEx(&controls);
+    ui::GdiplusScope gdiplus;
+    if (!gdiplus.valid()) {
+        CoUninitialize();
+        return 1;
+    }
 
     AppWindow app;
     int result = 1;

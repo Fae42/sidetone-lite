@@ -1,6 +1,7 @@
 #include "audio_pipeline.h"
 #include "dsp.h"
 #include "settings.h"
+#include "ui_metrics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -225,6 +226,38 @@ bool TestPipelineChannelMixingAndSilentFlag() {
     return true;
 }
 
+bool TestUiMetricsVolumeAndMeter() {
+    // Volume slider ergonomic non-linear mapping boundaries.
+    CHECK(std::abs(ui::VolumeToSliderFraction(0) - 0.0f) < 0.0001f);
+    CHECK(std::abs(ui::VolumeToSliderFraction(50) - 0.25f) < 0.0001f);
+    CHECK(std::abs(ui::VolumeToSliderFraction(100) - 0.5f) < 0.0001f);
+    CHECK(std::abs(ui::VolumeToSliderFraction(450) - 0.75f) < 0.0001f);
+    CHECK(std::abs(ui::VolumeToSliderFraction(800) - 1.0f) < 0.0001f);
+    CHECK(std::abs(ui::VolumeToSliderFraction(-50) - 0.0f) < 0.0001f);
+    CHECK(std::abs(ui::VolumeToSliderFraction(999) - 1.0f) < 0.0001f);
+
+    // Round trip across full range.
+    const int samples[] = {0, 15, 50, 100, 125, 250, 450, 600, 800};
+    for (int v : samples) {
+        const int back = ui::SliderFractionToVolume(ui::VolumeToSliderFraction(v), false);
+        CHECK(back == v);
+    }
+
+    // Center unity snapping around 0.5.
+    CHECK(ui::SliderFractionToVolume(0.485f, true) == 100);
+    CHECK(ui::SliderFractionToVolume(0.515f, true) == 100);
+    CHECK(ui::SliderFractionToVolume(0.45f, true) != 100);
+    CHECK(ui::SliderFractionToVolume(0.55f, true) != 100);
+
+    // Meter dB mapping boundaries.
+    CHECK(ui::PeakToMeterLevel(0.0f) == 0.0f);
+    CHECK(ui::PeakToMeterLevel(0.00001f) == 0.0f);
+    CHECK(std::abs(ui::PeakToMeterLevel(1.0f) - 1.0f) < 0.0001f);
+    CHECK(std::abs(ui::PeakToMeterLevel(2.0f) - 1.0f) < 0.0001f);
+    CHECK(ui::PeakToMeterLevel(0.5f) > 0.85f && ui::PeakToMeterLevel(0.5f) < 0.92f);
+    return true;
+}
+
 using TestFunction = bool (*)();
 struct NamedTest {
     const char* name;
@@ -242,6 +275,7 @@ int main() {
         {"pipeline recovers cleanly after loud shout", TestPipelineNoStickyAttenuationAfterLoudShout},
         {"pipeline discontinuity and underrun re-prime", TestPipelineDiscontinuityAndUnderrunReprime},
         {"pipeline channel mixing and silent flag", TestPipelineChannelMixingAndSilentFlag},
+        {"UI metrics volume mapping and meter curve", TestUiMetricsVolumeAndMeter},
     };
     int failures = 0;
     for (const auto& test : tests) {

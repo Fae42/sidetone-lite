@@ -270,6 +270,8 @@ struct AudioEngine::Impl {
     std::atomic<float> inputPeak{0.0f};
     std::atomic<int> micVolumePercent{-1};
     std::atomic<bool> micMuted{false};
+    std::atomic<double> streamPeriodMs{0.0};
+    std::atomic<bool> streamRawCapture{false};
 
     ~Impl() { Stop(); }
 
@@ -301,6 +303,8 @@ struct AudioEngine::Impl {
         inputPeak.store(0.0f, std::memory_order_relaxed);
         micVolumePercent.store(-1, std::memory_order_relaxed);
         micMuted.store(false, std::memory_order_relaxed);
+        streamPeriodMs.store(0.0, std::memory_order_relaxed);
+        streamRawCapture.store(false, std::memory_order_relaxed);
     }
 
     void AttachMicHealthWatcher(StreamResources& resources) {
@@ -617,6 +621,11 @@ struct AudioEngine::Impl {
 
         DWORD taskIndex = 0;
         resources.mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+        const double periodMs = (renderInit.periodFrames > 0 && renderInit.pcmFormat.sampleRate > 0)
+            ? (1000.0 * renderInit.periodFrames / renderInit.pcmFormat.sampleRate)
+            : 0.0;
+        streamPeriodMs.store(periodMs, std::memory_order_relaxed);
+        streamRawCapture.store(captureInit.rawMode, std::memory_order_relaxed);
         running.store(true, std::memory_order_relaxed);
         const std::wstring runningMessage = FormatRunningStatus(
             renderInit.periodFrames, renderInit.pcmFormat.sampleRate, captureInit.rawMode);
@@ -690,5 +699,12 @@ MicHealth AudioEngine::GetMicHealth() const noexcept {
     return MicHealth{
         impl_->micVolumePercent.load(std::memory_order_relaxed),
         impl_->micMuted.load(std::memory_order_relaxed),
+    };
+}
+
+StreamInfo AudioEngine::GetStreamInfo() const noexcept {
+    return StreamInfo{
+        impl_->streamPeriodMs.load(std::memory_order_relaxed),
+        impl_->streamRawCapture.load(std::memory_order_relaxed),
     };
 }

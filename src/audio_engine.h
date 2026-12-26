@@ -13,6 +13,11 @@ struct MicHealth {
     bool muted = false;
 };
 
+struct StreamInfo {
+    double periodMs = 0.0;
+    bool rawCapture = false;
+};
+
 enum class AudioState {
     Stopped,
     Running,
@@ -35,6 +40,7 @@ public:
     void SetNoiseGateEnabled(bool enabled) noexcept;
     float TakeInputPeak() noexcept;
     MicHealth GetMicHealth() const noexcept;
+    StreamInfo GetStreamInfo() const noexcept;
 
 private:
     struct Impl;

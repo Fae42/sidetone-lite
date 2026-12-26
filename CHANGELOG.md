@@ -7,12 +7,16 @@
 ### 新增
 
 - 采集流优先请求 `AudioCategory_Other` + `AUDCLNT_STREAMOPTIONS_RAW`，绕过系统/驱动语音增强 APO（AGC/AEC），不支持时自动回退
-- 监听期间的实时输入电平条（对数 dB 映射、平滑衰减与削波颜色提示）
-- 基于 `IAudioEndpointVolumeCallback` 的零轮询系统麦克风电平/静音底栏提示
+- 全新深色桌面声卡风格双缓冲 GDI+ 自绘界面（无缝标题栏、自绘圆角设备浮层、峰值保持渐变电平表、非线性 0–100%–800% 音量滑条与胶囊开关）
+- 基于 `IAudioEndpointVolumeCallback` 的零轮询系统麦克风电平/静音提醒
 - 持久化监听音量与轻量噪声门状态（向后兼容旧 `Jianting.ini`）
-- 抽取 `src/com_utils.h`（RAII 封装）与 `src/audio_pipeline.*`（可单测实时音频管线）
-- 扩展 `AudioPipeline` 与 `AppSettings` 自动化测试（含大喊削波后立即恢复的回归测试）
+- 抽取 `src/com_utils.h`（RAII 封装）、`src/audio_pipeline.*`（可单测实时音频管线）、`src/ui_metrics.h` 与 `src/ui_theme.*`
+- 扩展 `AudioPipeline`、`AppSettings` 与 `ui_metrics` 自动化测试（含大喊削波后立即恢复的回归测试）
 - GitHub 头图、徽章、信号流 Mermaid 图与 Issue/PR 模板
+
+### 变更
+
+- 许可证从 MIT 更换为 **MIT + No Capture License (`MITNC-1.1`)**（Source-Available，非 OSI 开源协议）
 
 ### 改进
 

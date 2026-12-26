@@ -11,7 +11,7 @@
   <a href="https://github.com/Fae42/sidetone-lite/releases/latest"><img src="https://img.shields.io/github/v/release/Fae42/sidetone-lite?color=7CE2A7&labelColor=0F1110" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-353F38?labelColor=0F1110" alt="Platform" />
   <img src="https://img.shields.io/badge/language-C%2B%2B20%20%7C%20Win32%20%7C%20WASAPI-353F38?labelColor=0F1110" alt="C++20 Win32 WASAPI" />
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Fae42/sidetone-lite?color=7CE2A7&labelColor=0F1110" alt="License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.1-7CE2A7?labelColor=0F1110" alt="License" /></a>
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
 
 ---
 
-Select a microphone and hear yourself in real time through your headphones. No Electron, no browser, no background service — just a single native executable of about **289 KiB**.
+Select a microphone and hear yourself in real time through your headphones. No Electron, no browser, no background service — just a single native executable of about **310 KiB**.
 
 <p align="center">
   <img src="docs/images/window.png" alt="Sidetone Lite main window" width="380" />
@@ -34,14 +34,15 @@ Select a microphone and hear yourself in real time through your headphones. No E
 
 ## Features
 
+- **Dark Studio Hardware UI:** Double-buffered GDI+ anti-aliased vector interface with a seamless DWM title bar, custom rounded device dropdown popup, capsule toggle switch, and dedicated telemetry pills (period & `RAW`).
 - **Raw capture bypass:** Requests `AudioCategory_Other` + `AUDCLNT_STREAMOPTIONS_RAW` first to bypass OS/driver voice APOs (AGC/AEC), gracefully falling back to standard `AudioCategory_Other` shared mode when unsupported (never using `GameChat`).
-- **Low-latency shared WASAPI:** Event-driven shared audio that attempts the lowest driver-supported period first with automatic fallback; the status bar shows the accepted period and whether raw mode is active.
-- **Live input level meter:** Logarithmic dB bar during monitoring with mint (normal), amber (hot), and coral (clipping) states; timer stops completely when idle for zero overhead.
-- **System mic health indicator:** Zero-polling `IAudioEndpointVolumeCallback` displays the live Windows microphone level in the footer and highlights mute warnings in real time.
-- **Volume & protection:** Adjustable 0–800% volume with 5 ms smoothed gain ramping and stateless soft clipping.
+- **Low-latency shared WASAPI:** Event-driven shared audio that attempts the lowest driver-supported period first with automatic fallback.
+- **Peak-hold input meter:** Smooth logarithmic dB gradient bar (green → mint → amber → coral) with peak-hold indicator and `-48 / -24 / -12 / -6 / 0 dB` scale; timer stops completely when idle for zero overhead.
+- **System mic health indicator:** Zero-polling `IAudioEndpointVolumeCallback` shows the live Windows microphone level in the input card header and highlights mute warnings in real time.
+- **Ergonomic volume & protection:** Non-linear 0–800% slider (fine `0%–100%` on the left half, `100%–800%` boost on the right half) with unity center snap, double-click/label reset to `100%`, 5 ms smoothed gain ramping, and stateless soft clipping.
 - **Lightweight noise gate:** Disabled by default, toggleable on the fly to attenuate background noise between phrases.
-- **Full settings persistence & keyboard navigation:** Remembers your microphone, volume, and noise-gate preference; supports `Tab` / arrow / `Space` navigation and improved per-monitor DPI handling.
-- **Single-file & private:** Around 289 KiB native executable with clear device-change alerts, no network access, no recording, and no resident service.
+- **Full settings persistence & keyboard navigation:** Remembers your microphone, volume, and noise-gate preference; supports `Tab` / arrow / wheel / `Space` navigation and improved per-monitor DPI handling.
+- **Single-file & private:** Around 310 KiB native executable with clear device-change alerts, no network access, no recording, and no resident service.
 
 ## Signal Pipeline
 
@@ -76,7 +77,7 @@ Download the latest executable from [Releases](https://github.com/Fae42/sidetone
 
 | Measured metric | Result | Notes |
 | --- | ---: | --- |
-| Executable size | About 289 KiB | Single file, no installation (v1.1.0 build) |
+| Executable size | About 310 KiB | Single file, no installation (double-buffered GDI+ UI) |
 | Average CPU over 20 minutes | About 0.35% of one core | Measured during extended monitoring (v1.0.0) |
 | Working set / private memory | About 31 MiB / 7.7 MiB | No heavyweight runtime |
 | Threads / handles at completion | 6 / 330 | No sustained growth |
@@ -104,6 +105,7 @@ Test coverage includes:
 - Soft-clip boundaries and normal-signal transparency
 - Noise-gate open/close/bypass transitions
 - End-to-end `AudioPipeline` checks: recovery after extreme loud shout, discontinuity reset & underrun re-priming, mono/stereo mixing, and silent-packet metering
+- UI metrics: non-linear volume slider round trip & unity `100%` snapping, logarithmic dB meter curve bounds
 
 CI runs the same build and tests on every push and pull request, reports the binary size, and uploads the Windows x64 executable.
 
@@ -120,7 +122,9 @@ src/
   audio_pipeline.*     Testable real-time audio processing pipeline
   audio_engine.*       WASAPI raw shared streams, device enumeration, mic health watcher
   settings.*           INI persistence (device ID, volume, noise gate)
-  app_window.*         Native Win32 dark UI, level meter, device notifications
+  app_window.*         Double-buffered GDI+ UI, meter, dropdown popup, device notifications
+  ui_metrics.h         Non-linear volume slider and dB meter math
+  ui_theme.*           Palette constants and GDI+ vector/icon primitives
   main.cpp             Entry point and DPI awareness
 tests/                 Zero-dependency automated unit tests
 docs/                  Design notes, banner, screenshots, and release notes
@@ -134,4 +138,4 @@ Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.1](LICENSE) (MIT + No Capture License — source-available, not an OSI-approved open-source license).
